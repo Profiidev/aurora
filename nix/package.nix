@@ -26,13 +26,7 @@ rustPlatform.buildRustPackage {
 
   src = ./..;
 
-  cargoLock = {
-    lockFile = ../Cargo.lock;
-    # gpui-mobile is only used on Android/iOS, but the lockfile still vendors it
-    outputHashes = {
-      "gpui-pre-mobile-0.1.0" = "sha256-0WAb3pWoWiccTe/SwUBkfEAzrHiyElRhGaK8ug2xowk=";
-    };
-  };
+  cargoHash = "sha256-9ePpzL120TuxxOiHPrGctSW7aZWP9SdgmDNufyGGgKw=";
 
   cargoBuildFlags = [
     "-p"

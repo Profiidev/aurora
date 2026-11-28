@@ -220,6 +220,10 @@ async fn accessory_follows_a_new_host_on_the_same_cable() {
 
   let (old, new): (aurora_proto::Id, aurora_proto::Id) = ([1; 32], [2; 32]);
   frame::write_hello(&mut hw, &old, true).await.unwrap();
+  // drain the phone's own hello and its answer to `old`, so the loop below
+  // only sees the answer to `new`
+  assert_eq!(next_hello(&mut hr).await, (phone.id(), true));
+  assert_eq!(next_hello(&mut hr).await, (phone.id(), false));
   wait_for("old host", || phone.links().is_linked(&old)).await;
 
   // a different daemon takes over the cable; it repeats its hello until
