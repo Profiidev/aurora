@@ -137,10 +137,8 @@ async fn streams_carry_typed_frames_both_ways() {
   let (phone, _p) = start("phone").await;
   let info = desktop.start_pairing().unwrap();
   pair_via(&desktop, &phone, &info.link).await;
-  wait_for("connected", || {
-    desktop.devices().iter().all(|d| d.connected)
-  })
-  .await;
+  // phone opens the stream, so wait on its view of the link
+  wait_for("connected", || phone.devices().iter().all(|d| d.connected)).await;
 
   let mut ch = phone
     .open_stream::<Echo>(&id_of(&desktop), &Prefix("> ".into()))
