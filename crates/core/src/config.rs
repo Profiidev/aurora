@@ -123,9 +123,20 @@ impl Default for PairingConfig {
 
 impl Config {
   pub fn files(&self) -> FilesSettings {
+    let dir = match &self.files.dir {
+      Some(dir) if dir.is_absolute() => dir.clone(),
+      Some(dir) => {
+        warn!(
+          "[files] dir {} is not absolute; using the default",
+          dir.display()
+        );
+        crate::services::files::default_dir()
+      }
+      None => crate::services::files::default_dir(),
+    };
     FilesSettings {
       auto_accept: self.files.auto_accept,
-      dir: (self.files.dir.clone()).unwrap_or_else(crate::services::files::default_dir),
+      dir,
     }
   }
 
@@ -391,6 +402,28 @@ mod tests {
     assert!(!config.pairing.discovery);
     assert_eq!(config.network.port, Some(4000));
     assert_eq!(unknown, ["network.typo"]);
+  }
+
+  #[test]
+  fn files_settings_round_trip_and_need_an_absolute_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    set_files_auto_accept(dir.path(), true).unwrap();
+    set_files_dir(dir.path(), Path::new("/data/in")).unwrap();
+    let state = dir.path().join("settings.toml");
+    let config = read_from(dir.path(), &state, std::iter::empty())
+      .unwrap()
+      .config;
+    let files = config.files();
+    assert!(files.auto_accept);
+    assert_eq!(files.dir, Path::new("/data/in"));
+    let relative = Config {
+      files: FilesConfig {
+        dir: Some("in".into()),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    assert_eq!(relative.files().dir, crate::services::files::default_dir());
   }
 
   #[test]

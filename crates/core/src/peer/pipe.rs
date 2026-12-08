@@ -494,11 +494,22 @@ async fn carry(shared: &Shared, send: &mut SendStream, recv: &mut RecvStream) ->
   };
   let write = async {
     loop {
-      let job = match timeout(ACK_DELAY, shared.wait(next_job::<false>)).await {
-        Ok(job) => job,
-        Err(_) => match shared.wait(|st| Some(next_job::<true>(st))).await {
-          Some(job) => job,
-          None => continue,
+      // idle until there is work; a small ack waits up to ACK_DELAY for
+      // company, so quiet pipes cost no wakeups
+      let urgent = shared
+        .wait(|st| match next_job::<false>(st) {
+          Some(job) => Some(Some(job)),
+          None => (st.received > st.ack_sent).then_some(None),
+        })
+        .await;
+      let job = match urgent {
+        Some(job) => job,
+        None => match timeout(ACK_DELAY, shared.wait(next_job::<false>)).await {
+          Ok(job) => job,
+          Err(_) => match shared.wait(|st| Some(next_job::<true>(st))).await {
+            Some(job) => job,
+            None => continue,
+          },
         },
       };
       let seg = match job {

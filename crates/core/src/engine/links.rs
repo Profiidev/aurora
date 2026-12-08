@@ -282,10 +282,13 @@ impl Engine {
   pub(super) async fn reconnect_loop(self: Arc<Self>) {
     sleep(Duration::from_secs(1)).await;
     loop {
-      let due: Vec<Device> = (self.store.lock().unwrap().devices().iter())
-        .filter(|d| (self.live.lock().unwrap().get(&d.id)).is_none_or(|l| !l.has(Path::Net)))
-        .cloned()
-        .collect();
+      let paired = self.paired();
+      let due: Vec<Device> = {
+        let live = self.live.lock().unwrap();
+        (paired.into_iter())
+          .filter(|d| live.get(&d.id).is_none_or(|l| !l.has(Path::Net)))
+          .collect()
+      };
       for device in due {
         self.spawn_dial(device, false);
       }
@@ -330,13 +333,11 @@ impl Engine {
   /// where we are the side that dials
   fn link_dials_due(&self) -> Vec<Device> {
     let links = self.node.links();
-    (self.store.lock().unwrap().devices().iter())
+    let paired = self.paired();
+    let live = self.live.lock().unwrap();
+    (paired.into_iter())
       .filter(|d| unhex(&d.id).is_ok_and(|p| self.node.id() < p && links.is_linked(&p)))
-      .filter(|d| {
-        (self.live.lock().unwrap().get(&d.id))
-          .is_none_or(|l| !l.has(Path::Usb) && !l.has(Path::Bluetooth))
-      })
-      .cloned()
+      .filter(|d| (live.get(&d.id)).is_none_or(|l| !l.has(Path::Usb) && !l.has(Path::Bluetooth)))
       .collect()
   }
 

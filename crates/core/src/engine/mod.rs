@@ -36,7 +36,7 @@ use crate::{
   pairing::hex,
   peer::{Service, Services, pipe::Pipes},
   store::Store,
-  types::{DeviceStatus, Event, Nearby, PairState},
+  types::{Device, DeviceStatus, Event, Nearby, PairState},
 };
 
 #[derive(Debug, Clone)]
@@ -154,9 +154,16 @@ impl Engine {
     self.settings.read().unwrap().clone()
   }
 
+  /// The paired devices. Never hold `store` and `live` at once: places that
+  /// need both take this copy first, so the two locks cannot deadlock.
+  pub(crate) fn paired(&self) -> Vec<Device> {
+    self.store.lock().unwrap().devices().to_vec()
+  }
+
   pub fn devices(&self) -> Vec<DeviceStatus> {
+    let paired = self.paired();
     let live = self.live.lock().unwrap();
-    (self.store.lock().unwrap().devices().iter())
+    (paired.iter())
       .map(|d| match live.get(&d.id) {
         Some(l) => DeviceStatus {
           device: d.clone(),
