@@ -80,8 +80,10 @@ is open.
 offer a file to a connected device. The receiver asks its user first unless
 `[files] auto_accept = true`: in the app when a window is open, otherwise
 through a desktop or Android notification; unanswered offers are declined
-after 5 minutes. Bytes go to a `.part` file, are checked against the
-sender's size and BLAKE3 hash, then saved under a free name: on the desktop
+after 5 minutes. The sender reads the file once, hashing as it goes (on
+Android straight from the picked document, without a copy); bytes go to a
+`.part` file, are checked against the offered size and the BLAKE3 hash sent
+at the end, then saved under a free name: on the desktop
 in `[files] dir` (default `~/Downloads/Aurora`), on Android in
 Downloads/Aurora, on iOS in the app's Documents (shown in the Files app).
 Either side can cancel; `aurora files list|accept|decline|cancel` manage

@@ -46,7 +46,7 @@ mod android {
   use std::{ffi::c_void, sync::Arc};
 
   use anyhow::{Result, anyhow};
-  use aurora_core::{engine::Engine, types::Transfer};
+  use aurora_core::{engine::Engine, services::files::Opened, types::Transfer};
   use gpui_mobile::android::jni as h;
   use jni::objects::JValue;
 
@@ -99,7 +99,8 @@ mod android {
             JValue::Long(offer.id as i64),
             JValue::Object(&device),
             JValue::Object(&name),
-            JValue::Long(offer.size as i64),
+            // -1: unknown
+            JValue::Long(offer.size.map_or(-1, |s| s as i64)),
           ],
         )
         .map(|_| ())
@@ -107,6 +108,49 @@ mod android {
       if let Err(e) = res {
         log::warn!("file prompt: {e}");
       }
+    }
+
+    fn open_uri(&self, uri: &str) -> Result<Opened> {
+      use std::os::fd::FromRawFd;
+
+      let (name, size, fd) = jvm::with_env(|env| {
+        let juri = env.new_string(uri).map_err(|e| jvm::call_err(env, e))?;
+        let info = jvm::call_with_context(
+          env,
+          CLASS,
+          jni::jni_str!("describe"),
+          jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)[Ljava/lang/String;"),
+          &[JValue::Object(&juri)],
+        )?
+        .l()
+        .map_err(|e| jvm::call_err(env, e))?;
+        // SAFETY: `describe` returns a String[]
+        let info = unsafe {
+          jni::objects::JObjectArray::<jni::objects::JString>::from_raw(env, info.into_raw())
+        };
+        let mut field = |i| -> Result<String, String> {
+          let s = info
+            .get_element(env, i)
+            .map_err(|e| jvm::call_err(env, e))?;
+          Ok(h::get_string(env, &s))
+        };
+        let (name, size) = (field(0)?, field(1)?);
+        let fd = jvm::call_with_context(
+          env,
+          CLASS,
+          jni::jni_str!("openFd"),
+          jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)I"),
+          &[JValue::Object(&juri)],
+        )?
+        .i()
+        .map_err(|e| jvm::call_err(env, e))?;
+        Ok((name, size.parse::<u64>().ok(), fd))
+      })
+      .map_err(|e| anyhow!("{e}"))?;
+      anyhow::ensure!(fd >= 0, "cannot open {uri}");
+      // SAFETY: `detachFd` hands us sole ownership of a valid descriptor
+      let file = unsafe { std::fs::File::from_raw_fd(fd) };
+      Ok(Opened { file, name, size })
     }
 
     fn unprompt(&self, id: u64) {

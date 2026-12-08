@@ -15,6 +15,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import android.provider.OpenableColumns;
 import android.provider.MediaStore;
 import android.text.format.Formatter;
 
@@ -55,6 +57,65 @@ public final class AuroraFiles {
             activity.runOnUiThread(() -> activity.requestPermissions(
                     new String[] {Manifest.permission.POST_NOTIFICATIONS}, 0x5001));
         }
+    }
+
+    /**
+     * Lets the user pick a document to send. Blocks until picked; call off
+     * the UI thread. Keeps a read grant so the engine process can open the
+     * document ({@link #openFd} gives it back), and returns its URI, or null
+     * when cancelled.
+     */
+    public static String pickFile(Activity activity) {
+        String uri = GpuiFilePicker.openFile(activity, "*/*");
+        if (uri == null) {
+            return null;
+        }
+        try {
+            activity.getContentResolver().takePersistableUriPermission(
+                    Uri.parse(uri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            // a provider without persistable grants: the temporary one may do
+        }
+        return uri;
+    }
+
+    /** The document's display name and size in bytes ("" when unknown). */
+    public static String[] describe(Context context, String uri) {
+        String name = "file";
+        String size = "";
+        try (Cursor c = context.getContentResolver().query(Uri.parse(uri),
+                new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
+                null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                if (!c.isNull(0)) {
+                    name = c.getString(0);
+                }
+                if (!c.isNull(1)) {
+                    size = Long.toString(c.getLong(1));
+                }
+            }
+        }
+        return new String[] {name, size};
+    }
+
+    /**
+     * Opens the document for reading and hands the descriptor to the caller,
+     * who closes it. The read grant {@link #pickFile} kept is no longer
+     * needed then.
+     */
+    public static int openFd(Context context, String uri) throws IOException {
+        Uri parsed = Uri.parse(uri);
+        ContentResolver resolver = context.getContentResolver();
+        ParcelFileDescriptor pfd = resolver.openFileDescriptor(parsed, "r");
+        if (pfd == null) {
+            throw new IOException("cannot open " + uri);
+        }
+        try {
+            resolver.releasePersistableUriPermission(parsed, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            // there was none to give back
+        }
+        return pfd.detachFd();
     }
 
     /** Accept or Decline from the notification. */

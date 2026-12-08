@@ -31,14 +31,14 @@ pub(crate) fn size(bytes: u64) -> String {
 /// "Received from Pixel · 2.4 MB", "Sending to Pixel · 40%"
 pub(crate) fn transfer_detail(t: &Transfer) -> SharedString {
   let who = &t.device_name;
-  let percent = t.done * 100 / t.size.max(1);
+  let percent = (t.percent()).map_or_else(|| size(t.done), |p| format!("{p}%"));
   match (&t.state, t.incoming) {
     (TransferState::Offered, _) => format!("From {who} · waiting for you"),
     (TransferState::Waiting, _) => format!("To {who} · waiting for approval"),
-    (TransferState::Running, true) => format!("Receiving from {who} · {percent}%"),
-    (TransferState::Running, false) => format!("Sending to {who} · {percent}%"),
-    (TransferState::Done, true) => format!("Received from {who} · {}", size(t.size)),
-    (TransferState::Done, false) => format!("Sent to {who} · {}", size(t.size)),
+    (TransferState::Running, true) => format!("Receiving from {who} · {percent}"),
+    (TransferState::Running, false) => format!("Sending to {who} · {percent}"),
+    (TransferState::Done, true) => format!("Received from {who} · {}", size(t.done)),
+    (TransferState::Done, false) => format!("Sent to {who} · {}", size(t.done)),
     (TransferState::Declined, _) => format!("Declined · {who}"),
     (TransferState::Cancelled, _) => format!("Cancelled · {who}"),
     (TransferState::Failed(e), _) => format!("Failed: {e}"),
@@ -57,7 +57,10 @@ impl AppView {
           cx,
           true,
           format!("{} wants to send a file", t.device_name),
-          Some(format!("{} · {}", t.name, size(t.size)).into()),
+          Some(match t.size {
+            Some(s) => format!("{} · {}", t.name, size(s)).into(),
+            None => t.name.clone().into(),
+          }),
           None,
         ))
         .child(
@@ -116,15 +119,18 @@ impl AppView {
           Some(transfer_detail(&t)),
           cancel,
         ))
-        .when(t.state == TransferState::Running, |c| {
-          c.child(
-            div().px_1().child(
-              Progress::new(SharedString::from(format!("progress-{id}")))
-                .value(t.done as f32 * 100. / t.size.max(1) as f32)
-                .color(cx.theme().primary),
-            ),
-          )
-        })
+        .when_some(
+          t.percent().filter(|_| t.state == TransferState::Running),
+          |c, p| {
+            c.child(
+              div().px_1().child(
+                Progress::new(SharedString::from(format!("progress-{id}")))
+                  .value(p as f32)
+                  .color(cx.theme().primary),
+              ),
+            )
+          },
+        )
     }))
   }
 }
@@ -203,7 +209,12 @@ mod tests {
     let t = transfer(1, true, TransferState::Running);
     assert_eq!(transfer_detail(&t), "Receiving from home · 50%");
     let t = transfer(1, false, TransferState::Done);
-    assert_eq!(transfer_detail(&t), "Sent to home · 2 KB");
+    assert_eq!(transfer_detail(&t), "Sent to home · 1 KB");
+    let t = Transfer {
+      size: None,
+      ..transfer(1, true, TransferState::Running)
+    };
+    assert_eq!(transfer_detail(&t), "Receiving from home · 1 KB");
     assert_eq!(size(5 << 20), "5.0 MB");
   }
 }

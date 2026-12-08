@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
   engine::Engine,
   services::Files,
-  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer},
+  types::{AppSettings, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState, Transfer},
 };
 
 macro_rules! command {
@@ -122,8 +122,8 @@ command!(SettingsSetFilesDir, "settings:set_files_dir", PathBuf => (), |p, e| {
 pub struct SendFile {
   /// Hex id of a connected device
   pub device: String,
-  /// Absolute path, read by the engine
-  pub path: PathBuf,
+  /// An absolute path, or a document URI, read by the engine
+  pub source: FileSource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,8 +133,10 @@ pub struct Decision {
 }
 
 command!(FilesSend, "files:send", SendFile => Transfer, |p, e| {
-  anyhow::ensure!(p.path.is_absolute(), "the path must be absolute");
-  Files::send(&e, &p.device, &p.path).await
+  if let FileSource::Path(path) = &p.source {
+    anyhow::ensure!(path.is_absolute(), "the path must be absolute");
+  }
+  Files::send(&e, &p.device, p.source).await
 });
 command!(FilesList, "files:list", () => Vec<Transfer>, |_p, e| Files::list(&e));
 command!(FilesDecide, "files:decide", Decision => (), |p, e| Files::decide(&e, p.id, p.accept));

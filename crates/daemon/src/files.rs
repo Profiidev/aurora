@@ -31,7 +31,10 @@ impl FilesPlatform for DesktopFiles {
       let shown = Notification::new()
         .appname("Aurora")
         .summary(&format!("{} wants to send a file", offer.device_name))
-        .body(&format!("{} ({})", offer.name, size(offer.size)))
+        .body(&match offer.size {
+          Some(s) => format!("{} ({})", offer.name, size(s)),
+          None => offer.name.clone(),
+        })
         .icon("folder-download")
         .action("accept", "Accept")
         .action("decline", "Decline")

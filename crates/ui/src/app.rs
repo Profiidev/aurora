@@ -1,7 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use aurora_core::types::{
-  AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer, TransferState,
+  AppSettings, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState, Transfer,
+  TransferState,
 };
 use gpui::{AppContext, Context, Entity, IntoElement, Render, SharedString, Styled, Window};
 use gpui_kit::component::{ActiveTheme, WindowExt, input::InputState, notification::Notification};
@@ -422,6 +423,17 @@ impl AppView {
     let Some(device) = self.selected.clone() else {
       return;
     };
+    if self.backend.native_picker() {
+      self.bg(
+        cx,
+        move |b| match b.pick_file()? {
+          Some(source) => b.send_file(&device, source).map(drop),
+          None => Ok(()),
+        },
+        |this, res, cx| this.report(res, cx),
+      );
+      return;
+    }
     let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
       files: true,
       directories: false,
@@ -439,7 +451,7 @@ impl AppView {
         .update(cx, |this, cx| {
           this.bg(
             cx,
-            move |b| b.send_file(&device, &path),
+            move |b| b.send_file(&device, FileSource::Path(path)),
             |this, res, cx| this.report(res.map(drop), cx),
           );
         })

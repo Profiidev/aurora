@@ -12,7 +12,7 @@ use std::{
 use anyhow::Result;
 use aurora_core::{
   ipc::{self, commands as cmd},
-  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer},
+  types::{AppSettings, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState, Transfer},
 };
 use aurora_ui::{Backend, DaemonBackend};
 use gpui_mobile::android::jni as h;
@@ -177,8 +177,31 @@ impl Backend for AndroidBackend {
   fn transfers(&self) -> Result<Vec<Transfer>> {
     self.0.transfers()
   }
-  fn send_file(&self, device: &str, path: &Path) -> Result<Transfer> {
-    self.0.send_file(device, path)
+  fn send_file(&self, device: &str, source: FileSource) -> Result<Transfer> {
+    self.0.send_file(device, source)
+  }
+  /// Android's document picker: the engine reads the document itself, no
+  /// copy in the cache
+  fn native_picker(&self) -> bool {
+    true
+  }
+  fn pick_file(&self) -> Result<Option<FileSource>> {
+    let uri = h::with_env(|env| {
+      let activity = h::activity(env)?;
+      let cls = jvm::class(env, "dev.gpui.mobile.AuroraFiles")?;
+      let uri = env
+        .call_static_method(
+          &cls,
+          jni::jni_str!("pickFile"),
+          jni::jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"),
+          &[JValue::Object(&activity)],
+        )
+        .and_then(|v| v.l())
+        .map_err(|e| jvm::call_err(env, e))?;
+      Ok((!uri.is_null()).then(|| h::get_string(env, &uri)))
+    })
+    .map_err(anyhow::Error::msg)?;
+    Ok(uri.map(FileSource::Uri))
   }
   fn decide_file(&self, id: u64, accept: bool) -> Result<()> {
     self.0.decide_file(id, accept)

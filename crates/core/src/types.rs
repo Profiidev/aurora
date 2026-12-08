@@ -102,13 +102,29 @@ pub struct Transfer {
   pub device_name: String,
   /// File name, without directories
   pub name: String,
-  pub size: u64,
+  /// `None` while the sender's source did not say
+  pub size: Option<u64>,
   pub incoming: bool,
   /// Bytes moved so far
   pub done: u64,
   pub state: TransferState,
   /// Incoming: where it was saved. Outgoing: what was sent.
   pub path: Option<String>,
+}
+
+impl Transfer {
+  /// How far it got, when the size is known
+  pub fn percent(&self) -> Option<u64> {
+    self.size.map(|size| self.done * 100 / size.max(1))
+  }
+}
+
+/// A file to send: a path, or on Android a document picked by the user
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FileSource {
+  Path(std::path::PathBuf),
+  /// `content://` URI, opened by the platform
+  Uri(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

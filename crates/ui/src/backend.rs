@@ -1,7 +1,7 @@
-use std::path::Path;
-
 use anyhow::Result;
-use aurora_core::types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer};
+use aurora_core::types::{
+  AppSettings, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState, Transfer,
+};
 
 /// What the views need from the pairing engine. Blocking: views call it from
 /// a background task. Desktop talks to `aurorad`, mobile owns an engine.
@@ -23,13 +23,22 @@ pub trait Backend: Send + Sync + 'static {
   fn set_background(&self, on: bool) -> Result<()>;
   /// Running and recent file transfers
   fn transfers(&self) -> Result<Vec<Transfer>>;
-  /// Offers the file at `path` to connected `device`
-  fn send_file(&self, device: &str, path: &Path) -> Result<Transfer>;
+  /// Offers the file `source` names to connected `device`
+  fn send_file(&self, device: &str, source: FileSource) -> Result<Transfer>;
+  /// The platform's own file picker hands out [`FileSource::Uri`]s
+  /// (Android); elsewhere the views pick paths through gpui
+  fn native_picker(&self) -> bool {
+    false
+  }
+  /// Shows the native picker; `None` when cancelled
+  fn pick_file(&self) -> Result<Option<FileSource>> {
+    anyhow::bail!("no native file picker here")
+  }
   /// The answer to an incoming file offer
   fn decide_file(&self, id: u64, accept: bool) -> Result<()>;
   fn cancel_file(&self, id: u64) -> Result<()>;
   fn set_files_auto_accept(&self, on: bool) -> Result<()>;
-  fn set_files_dir(&self, dir: &Path) -> Result<()>;
+  fn set_files_dir(&self, dir: &std::path::Path) -> Result<()>;
   /// Tells the engine a window is open, for as long as the process lives;
   /// Bluetooth only runs while someone looks
   fn hold_presence(&self) {}
@@ -104,10 +113,10 @@ mod daemon {
     fn transfers(&self) -> Result<Vec<Transfer>> {
       ipc::send::<cmd::FilesList>(())
     }
-    fn send_file(&self, device: &str, path: &Path) -> Result<Transfer> {
+    fn send_file(&self, device: &str, source: FileSource) -> Result<Transfer> {
       ipc::send::<cmd::FilesSend>(cmd::SendFile {
         device: device.into(),
-        path: path.into(),
+        source,
       })
     }
     fn decide_file(&self, id: u64, accept: bool) -> Result<()> {
@@ -119,7 +128,7 @@ mod daemon {
     fn set_files_auto_accept(&self, on: bool) -> Result<()> {
       ipc::send::<cmd::SettingsSetFilesAutoAccept>(on)
     }
-    fn set_files_dir(&self, dir: &Path) -> Result<()> {
+    fn set_files_dir(&self, dir: &std::path::Path) -> Result<()> {
       ipc::send::<cmd::SettingsSetFilesDir>(dir.into())
     }
     fn hold_presence(&self) {

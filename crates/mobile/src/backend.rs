@@ -10,7 +10,7 @@ use aurora_core::{
   engine::{Engine, Settings},
   ipc::commands::app_settings,
   services::Files,
-  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer},
+  types::{AppSettings, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState, Transfer},
 };
 use aurora_ui::Backend;
 use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
@@ -133,8 +133,8 @@ impl Backend for EngineBackend {
   fn transfers(&self) -> Result<Vec<Transfer>> {
     Files::list(&self.engine)
   }
-  fn send_file(&self, device: &str, path: &Path) -> Result<Transfer> {
-    self.rt.block_on(Files::send(&self.engine, device, path))
+  fn send_file(&self, device: &str, source: FileSource) -> Result<Transfer> {
+    self.rt.block_on(Files::send(&self.engine, device, source))
   }
   fn decide_file(&self, id: u64, accept: bool) -> Result<()> {
     Files::decide(&self.engine, id, accept)

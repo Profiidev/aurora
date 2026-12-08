@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail};
 use aurora_core::{
   config,
   ipc::{self, commands as cmd},
-  types::{Confirm, DeviceStatus, Event, PairInfo, PairState, Transfer, TransferState},
+  types::{Confirm, DeviceStatus, Event, FileSource, PairInfo, PairState, Transfer, TransferState},
 };
 use clap::{Parser, Subcommand};
 use qrcode::{QrCode, render::unicode};
@@ -258,18 +258,19 @@ fn send(device: &str, file: &std::path::Path) -> Result<()> {
   let device = find_device(device)?;
   let path = std::fs::canonicalize(file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
   let events = ipc::subscribe::<cmd::Events>(())?;
-  let sent = ipc::send::<cmd::FilesSend>(cmd::SendFile { device, path })?;
-  println!(
-    "offered {} ({} bytes), waiting for the device",
-    sent.name, sent.size
-  );
+  let source = FileSource::Path(path);
+  let sent = ipc::send::<cmd::FilesSend>(cmd::SendFile { device, source })?;
+  println!("offered {}, waiting for the device", sent.name);
   for event in events {
     let Event::Transfer(t) = event? else { continue };
     if t.id != sent.id {
       continue;
     }
     match t.state {
-      TransferState::Running => eprint!("\r{}%", t.done * 100 / t.size.max(1)),
+      TransferState::Running => match t.percent() {
+        Some(p) => eprint!("\r{p}%"),
+        None => eprint!("\r{} bytes", t.done),
+      },
       TransferState::Done => {
         eprintln!();
         println!("sent");
@@ -304,7 +305,9 @@ fn print_transfer(t: &Transfer) {
   let dir = if t.incoming { "from" } else { "to" };
   let state = match &t.state {
     TransferState::Offered => "offered, accept with `aurora files accept`".into(),
-    TransferState::Running => format!("{}%", t.done * 100 / t.size.max(1)),
+    TransferState::Running => {
+      (t.percent()).map_or_else(|| format!("{} bytes", t.done), |p| format!("{p}%"))
+    }
     TransferState::Failed(e) => format!("failed: {e}"),
     s => format!("{s:?}").to_lowercase(),
   };

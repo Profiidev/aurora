@@ -10,8 +10,8 @@ use anyhow::{Result, bail};
 use aurora_core::{
   pairing::Target,
   types::{
-    AppSettings, Confirm, Device, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer,
-    TransferState,
+    AppSettings, Confirm, Device, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState,
+    Transfer, TransferState,
   },
 };
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
@@ -108,7 +108,7 @@ pub fn transfer(id: u64, incoming: bool, state: TransferState) -> Transfer {
     device: "a".into(),
     device_name: "home".into(),
     name: "photo.jpg".into(),
-    size: 2048,
+    size: Some(2048),
     incoming,
     done: 1024,
     state,
@@ -201,8 +201,8 @@ impl Backend for FakeBackend {
   fn transfers(&self) -> Result<Vec<Transfer>> {
     Ok(self.0.lock().unwrap().transfers.clone())
   }
-  fn send_file(&self, device: &str, path: &std::path::Path) -> Result<Transfer> {
-    let mut s = self.log(format!("send_file {device} {}", path.display()));
+  fn send_file(&self, device: &str, source: FileSource) -> Result<Transfer> {
+    let mut s = self.log(format!("send_file {device} {source:?}"));
     let t = transfer(s.transfers.len() as u64 + 1, false, TransferState::Waiting);
     s.transfers.push(t.clone());
     Ok(t)
