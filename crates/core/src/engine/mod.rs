@@ -17,22 +17,24 @@ mod session;
 
 use std::{
   collections::{HashMap, HashSet},
-  path::Path,
-  sync::{Arc, Mutex, RwLock, atomic::AtomicUsize},
+  sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+  },
   time::Duration,
 };
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use aurora_proto::Id;
-use aurora_transport::{Links, Node, load_or_create_key};
-use tokio::sync::broadcast;
+use aurora_transport::{Connection, Links, Node, load_or_create_key, random_bytes};
+use tokio::sync::{broadcast, watch};
 use tracing::{info, warn};
 
-pub use self::bluetooth::PresenceGuard;
+pub use self::{bluetooth::PresenceGuard, links::Path};
 use self::{links::Live, session::Session};
 use crate::{
   pairing::hex,
-  peer::{PeerRegistry, messages},
+  peer::{Service, Services, pipe::Pipes},
   store::Store,
   types::{DeviceStatus, Event, Nearby, PairState},
 };
@@ -67,25 +69,24 @@ pub struct Engine {
   /// Devices being dialed, so the reconnect loop does not dial twice
   trying: Mutex<HashSet<String>>,
   nearby: Mutex<HashMap<Id, Nearby>>,
-  local: Mutex<(Option<u8>, bool)>,
+  /// The best connection per paired device, for resumable streams to follow
+  best: Mutex<HashMap<String, watch::Sender<Option<Connection>>>>,
   events: broadcast::Sender<Event>,
-  peers: PeerRegistry,
+  services: Services,
+  pipes: Pipes,
+  next_sid: AtomicU64,
   /// Open app windows (desktop) or a foreground app (phone)
   ui: Arc<AtomicUsize>,
 }
 
 impl Engine {
   /// Opens the store and key in `dir`, binds the node and starts the accept,
-  /// reconnect and discovery loops
-  pub async fn start(settings: Settings, dir: &Path) -> Result<Arc<Self>> {
-    Self::start_with(settings, dir, messages::register_all).await
-  }
-
-  /// [`Engine::start`] with a custom set of peer messages
-  pub async fn start_with(
+  /// reconnect and discovery loops. `services` are the features this device
+  /// offers its peers.
+  pub async fn start(
     settings: Settings,
-    dir: &Path,
-    register: impl FnOnce(&mut PeerRegistry),
+    dir: &std::path::Path,
+    services: Services,
   ) -> Result<Arc<Self>> {
     let key = load_or_create_key(&dir.join("key"))?;
     let node = Node::bind(key, settings.port, settings.relay).await?;
@@ -93,8 +94,6 @@ impl Engine {
       warn!("{e:#}");
     }
     node.set_usb(settings.usb);
-    let mut peers = PeerRegistry::default();
-    register(&mut peers);
     let engine = Arc::new(Self {
       node,
       settings: RwLock::new(settings),
@@ -103,9 +102,11 @@ impl Engine {
       live: Default::default(),
       trying: Default::default(),
       nearby: Default::default(),
-      local: Default::default(),
+      best: Default::default(),
       events: broadcast::channel(64).0,
-      peers,
+      services,
+      pipes: Pipes::default(),
+      next_sid: AtomicU64::new(u64::from_le_bytes(random_bytes())),
       ui: Arc::default(),
     });
     info!(
@@ -148,20 +149,6 @@ impl Engine {
     self.settings.read().unwrap().clone()
   }
 
-  /// Battery of this device, sent to peers in `Hello` and as
-  /// [`messages::BatteryStatus`] when it changes
-  pub fn set_local_status(self: &Arc<Self>, battery: Option<u8>, charging: bool) {
-    *self.local.lock().unwrap() = (battery, charging);
-    let ids: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
-    for id in ids {
-      let engine = self.clone();
-      tokio::spawn(async move {
-        let status = messages::Battery { battery, charging };
-        engine.notify::<messages::BatteryStatus>(&id, &status).await
-      });
-    }
-  }
-
   pub fn devices(&self) -> Vec<DeviceStatus> {
     let live = self.live.lock().unwrap();
     (self.store.lock().unwrap().devices().iter())
@@ -176,6 +163,7 @@ impl Engine {
           battery: None,
           charging: false,
           via: None,
+          services: Vec::new(),
         },
       })
       .collect()
@@ -185,8 +173,40 @@ impl Engine {
     self.session.lock().unwrap().state()
   }
 
-  pub(crate) fn peers(&self) -> &PeerRegistry {
-    &self.peers
+  pub(crate) fn services(&self) -> &Services {
+    &self.services
+  }
+
+  /// The running service `S`, for its own API
+  pub fn service<S: Service>(&self) -> Result<Arc<S>> {
+    (self.services.get::<S>()).ok_or_else(|| anyhow!("the {} service is not running", S::NAME))
+  }
+
+  /// Limits the services paired `device` may use here; `None` allows all
+  pub fn set_allowed_services(&self, device: &str, services: Option<Vec<String>>) -> Result<()> {
+    if !self.store.lock().unwrap().set_services(device, services)? {
+      anyhow::bail!("unknown device");
+    }
+    Ok(())
+  }
+
+  pub(crate) fn pipes(&self) -> &Pipes {
+    &self.pipes
+  }
+
+  pub(crate) fn next_sid(&self) -> u64 {
+    self.next_sid.fetch_add(1, Ordering::Relaxed)
+  }
+
+  /// `device` may use `service` here: core always, others unless its
+  /// device record limits them
+  pub(crate) fn allowed(&self, device: &str, service: &str) -> bool {
+    service == crate::services::Core::NAME
+      || (self.store.lock().unwrap().get(device)).is_some_and(|d| {
+        d.services
+          .as_ref()
+          .is_none_or(|s| s.iter().any(|s| s == service))
+      })
   }
 
   /// Where the phone app attaches its USB accessory
@@ -237,9 +257,13 @@ pub(crate) mod tests {
   pub(crate) async fn engine(name: &str, discovery: bool) -> (Arc<Engine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     (
-      Engine::start(settings(name, discovery), dir.path())
-        .await
-        .unwrap(),
+      Engine::start(
+        settings(name, discovery),
+        dir.path(),
+        crate::peer::Services::new(),
+      )
+      .await
+      .unwrap(),
       dir,
     )
   }

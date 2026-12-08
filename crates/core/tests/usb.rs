@@ -4,7 +4,12 @@ mod common;
 
 use std::time::Duration;
 
-use aurora_core::{engine::Settings, pairing::hex, peer::messages, types::Event};
+use aurora_core::{
+  engine::Settings,
+  pairing::hex,
+  services::{Battery, battery::Level, core::Ping},
+  types::Event,
+};
 use common::*;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -54,7 +59,7 @@ async fn pairs_over_the_cable_and_shows_usb() {
   // the paired devices talk over the cable right away
   wait_for("connected", || phone.devices().iter().all(|d| d.connected)).await;
   phone
-    .request::<messages::Ping>(&hex(&desktop.id()), &())
+    .request::<Ping>(&hex(&desktop.id()), &())
     .await
     .unwrap();
 }
@@ -72,8 +77,8 @@ async fn pulling_the_cable_keeps_the_device_connected() {
   wait_for("link up", || desktop.links().is_linked(&phone.id())).await;
   // give the lower id side time to dial over the link
   tokio::time::sleep(Duration::from_millis(500)).await;
-  desktop.request::<messages::Ping>(&pid, &()).await.unwrap();
-  phone.request::<messages::Ping>(&did, &()).await.unwrap();
+  desktop.request::<Ping>(&pid, &()).await.unwrap();
+  phone.request::<Ping>(&did, &()).await.unwrap();
   for e in [&desktop, &phone] {
     assert_eq!(e.devices()[0].via.as_deref(), Some("USB"));
   }
@@ -86,8 +91,16 @@ async fn pulling_the_cable_keeps_the_device_connected() {
   )
   .await;
   assert!(desktop.devices()[0].connected);
-  desktop.request::<messages::Ping>(&pid, &()).await.unwrap();
-  phone.set_local_status(Some(7), false);
+  desktop.request::<Ping>(&pid, &()).await.unwrap();
+  Battery::set_local(
+    &phone,
+    Level {
+      battery: Some(7),
+      charging: false,
+    },
+  )
+  .await
+  .unwrap();
   next(
     &mut dev,
     |e| matches!(e, Event::DeviceConnected(s) if s.battery == Some(7)),
@@ -109,4 +122,41 @@ async fn usb_setting_round_trips() {
   assert!(desktop.settings().usb);
   desktop.set_settings(settings("desktop"));
   assert!(!desktop.settings().usb);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_carry_on_when_the_cable_is_pulled() {
+  let (desktop, phone, _dirs) = paired_with(with_bulk).await;
+  let cable = cable(&desktop, &phone);
+  wait_for("USB", || {
+    [&desktop, &phone]
+      .iter()
+      .all(|e| e.devices()[0].via.as_deref() == Some("USB"))
+  })
+  .await;
+  let transfer = tokio::spawn({
+    let (phone, desktop) = (phone.clone(), desktop.clone());
+    async move { sink(&phone, &desktop, 64 << 20).await }
+  });
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  assert!(!transfer.is_finished(), "pull the cable mid-transfer");
+  cable.abort();
+  transfer.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_move_to_a_cable_plugged_in_mid_transfer() {
+  let (desktop, phone, _dirs) = paired_with(with_bulk).await;
+  let transfer = tokio::spawn({
+    let (phone, desktop) = (phone.clone(), desktop.clone());
+    async move { sink(&phone, &desktop, 96 << 20).await }
+  });
+  tokio::time::sleep(Duration::from_millis(200)).await;
+  let cable = cable(&desktop, &phone);
+  wait_for("USB", || desktop.devices()[0].via.as_deref() == Some("USB")).await;
+  // the stream moved to the cable; pulling it moves it back
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  assert!(!transfer.is_finished(), "still moving data");
+  cable.abort();
+  transfer.await.unwrap();
 }

@@ -36,7 +36,12 @@ async fn main() -> Result<()> {
   };
   config::warn_unknown(&loaded.unknown);
 
-  let engine = Engine::start(loaded.config.settings(), &config::state_dir()).await?;
+  let engine = Engine::start(
+    loaded.config.settings(),
+    &config::state_dir(),
+    aurora_core::peer::Services::new().with(aurora_core::services::Battery::default()),
+  )
+  .await?;
   let _watcher = config::watch({
     let engine = engine.clone();
     move |config| {

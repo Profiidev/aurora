@@ -45,7 +45,11 @@ impl EngineBackend {
       background: BACKGROUND.then_some(loaded.config.mobile.background),
     };
     multicast(settings.discovery);
-    let engine = rt.block_on(Engine::start(settings, dir))?;
+    let engine = rt.block_on(Engine::start(
+      settings,
+      dir,
+      aurora_core::peer::Services::new().with(aurora_core::services::Battery::default()),
+    ))?;
     #[cfg(target_os = "android")]
     {
       // the IPC client's settings changes reach the engine, not this backend

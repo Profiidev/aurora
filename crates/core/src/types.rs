@@ -14,6 +14,9 @@ pub struct Device {
   pub relay: Option<String>,
   #[serde(default)]
   pub addrs: Vec<SocketAddr>,
+  /// Services this device may use here; `None` allows all
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub services: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -25,6 +28,9 @@ pub struct DeviceStatus {
   /// How messages reach it now: "USB", "Direct" or "Relay"
   #[serde(default)]
   pub via: Option<String>,
+  /// Services the device runs, from its `Hello`; empty while offline
+  #[serde(default)]
+  pub services: Vec<String>,
 }
 
 /// What a waiting session shows so the other side can find it

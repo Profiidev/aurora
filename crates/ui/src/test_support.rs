@@ -85,11 +85,13 @@ pub fn device(id: &str, name: &str) -> DeviceStatus {
       paired_at: 1,
       relay: None,
       addrs: vec![],
+      services: None,
     },
     connected: true,
     battery: None,
     charging: false,
     via: Some("USB".into()),
+    services: vec!["core".into(), "battery".into()],
   }
 }
 

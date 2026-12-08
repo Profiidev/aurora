@@ -87,6 +87,16 @@ impl Store {
     self.save()
   }
 
+  /// Limits the services `id` may use here; `None` allows all
+  pub fn set_services(&mut self, id: &str, services: Option<Vec<String>>) -> Result<bool> {
+    let Some(d) = self.devices.iter_mut().find(|d| d.id == id) else {
+      return Ok(false);
+    };
+    d.services = services;
+    self.save()?;
+    Ok(true)
+  }
+
   pub fn remove(&mut self, id: &str) -> Result<bool> {
     let len = self.devices.len();
     self.devices.retain(|d| d.id != id);
@@ -119,6 +129,7 @@ mod tests {
       paired_at: 1,
       relay: None,
       addrs: vec!["10.0.0.2:4000".parse().unwrap()],
+      services: None,
     };
     let mut store = Store::open(dir.path()).unwrap();
     store.insert(device.clone()).unwrap();
@@ -153,6 +164,7 @@ mod tests {
           paired_at: 1,
           relay: None,
           addrs: vec![],
+          services: None,
         })
         .unwrap();
     }

@@ -179,6 +179,7 @@ impl Devices {
           battery,
           charging,
           via,
+          ..
         } in ipc::send::<cmd::DevicesList>(())?
         {
           let state = match via {
