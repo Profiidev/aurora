@@ -57,11 +57,17 @@
         <key>NSAllowsArbitraryLoads</key>
         <true />
     </dict>
+    <!-- received files land in Documents, shown in the Files app -->
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <!-- iOS ends the app on its first Bluetooth use without this -->
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Aurora reaches your computer over Bluetooth while the app is open and Wi-Fi is not available.</string>
     <!-- disabled: enable with gpui-mobile features image_picker / camera / microphone
     <key>NSPhotoLibraryUsageDescription</key>
     <string>This app needs access to your photo library to pick images.</string>
-    <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>Aurora reaches your computer over Bluetooth while the app is open and Wi-Fi is not available.</string>
     <key>NSCameraUsageDescription</key>
     <string>This app needs access to the camera to take photos and videos.</string>
     <key>NSMicrophoneUsageDescription</key>

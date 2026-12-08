@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, bail};
 use aurora_proto::{Id, Msg, read_msg, write_msg};
 use aurora_transport::{Connection, Hints, LinkEvent, LinkKind, SendStream, Via, remote_id, via};
 use tokio::{
-  sync::broadcast::error::RecvError,
+  sync::{broadcast::error::RecvError, watch},
   time::{sleep, timeout},
 };
 use tracing::{debug, info};
@@ -17,7 +17,8 @@ use tracing::{debug, info};
 use super::{Engine, pair_flow::Hello};
 use crate::{
   pairing::{hex, unhex},
-  peer::{self, PeerCtx, messages},
+  peer::{self, PeerCtx, Service},
+  services::core,
   types::{Device, DeviceStatus, Event},
 };
 
@@ -26,15 +27,15 @@ const RECONNECT_EVERY: Duration = Duration::from_secs(10);
 pub(super) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How a connection reaches the device, best first
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Path {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Path {
   Usb,
   Net,
   Bluetooth,
 }
 
 impl Path {
-  pub(super) fn of(conn: &Connection) -> Self {
+  pub fn of(conn: &Connection) -> Self {
     match via(conn) {
       Via::Link(LinkKind::Usb) => Path::Usb,
       Via::Link(LinkKind::Bluetooth) => Path::Bluetooth,
@@ -90,9 +91,59 @@ fn dialed_by_lower(conn: &Connection, me: &Id) -> bool {
 }
 
 impl Engine {
-  /// The connection to send to `device` on: the link one while it is up
-  pub(crate) fn live_conn(&self, device: &str) -> Option<Connection> {
-    self.live.lock().unwrap().get(device)?.conns().next()
+  /// The connections to `device`, best (the link one while it is up) first
+  pub(crate) fn conns(&self, device: &str) -> Vec<Connection> {
+    (self.live.lock().unwrap().get(device))
+      .map(|l| l.conns().collect())
+      .unwrap_or_default()
+  }
+
+  /// Hex ids of the connected devices
+  pub fn connected(&self) -> Vec<String> {
+    self.live.lock().unwrap().keys().cloned().collect()
+  }
+
+  /// How messages reach `device` right now
+  pub fn path(&self, device: &str) -> Option<Path> {
+    self.conns(device).first().map(Path::of)
+  }
+
+  /// The connected `device` runs service `S`
+  pub fn supports<S: Service>(&self, device: &str) -> bool {
+    (self.live.lock().unwrap().get(device))
+      .is_some_and(|l| l.status.services.iter().any(|s| s == S::NAME))
+  }
+
+  /// Follows the best connection to `device`; closes once it is unpaired
+  pub(crate) fn best_conn(&self, device: &str) -> watch::Receiver<Option<Connection>> {
+    let mut best = self.best.lock().unwrap();
+    best
+      .entry(device.to_owned())
+      .or_insert_with(|| watch::channel(self.conns(device).into_iter().next()).0)
+      .subscribe()
+  }
+
+  /// Tells resumable streams to `device` that its best connection changed
+  fn publish_best(&self, device: &str) {
+    let now = self.conns(device).into_iter().next();
+    if let Some(tx) = self.best.lock().unwrap().get(device) {
+      tx.send_if_modified(|old| {
+        let changed =
+          old.as_ref().map(Connection::stable_id) != now.as_ref().map(Connection::stable_id);
+        if changed {
+          old.clone_from(&now);
+        }
+        changed
+      });
+    }
+  }
+
+  /// `device` is gone for good: its streams fail, its services hear it left
+  fn drop_device(&self, device: &str, was_live: bool) {
+    self.best.lock().unwrap().remove(device);
+    if was_live {
+      self.services.disconnected(device);
+    }
   }
 
   /// Reports devices whose connection moved to another path (direct to
@@ -132,6 +183,7 @@ impl Engine {
     for conn in live.iter().flat_map(Live::conns) {
       conn.close(0u32.into(), b"unpaired");
     }
+    self.drop_device(device, live.is_some());
     self.emit(Event::Unpaired(device.into()));
   }
 
@@ -141,8 +193,9 @@ impl Engine {
     }
     let live = self.live.lock().unwrap().remove(id);
     if let Some(conn) = live.as_ref().and_then(|l| l.conns().next()) {
-      let _ = peer::notify_on::<messages::Unpair>(&conn, &()).await;
+      let _ = peer::notify_on::<core::Unpair>(&conn, &()).await;
     }
+    self.drop_device(id, live.is_some());
     for conn in live.iter().flat_map(Live::conns) {
       linger_close(&conn).await;
     }
@@ -206,12 +259,7 @@ impl Engine {
         linger(&conn, send).await;
         Ok(())
       }
-      Msg::Hello {
-        name,
-        os,
-        battery,
-        charging,
-      } => {
+      Msg::Hello { name, os, services } => {
         let id = hex(&remote_id(&conn));
         if self.store.lock().unwrap().get(&id).is_none() {
           write_msg(&mut send, &Msg::Unpair).await?;
@@ -221,7 +269,7 @@ impl Engine {
         }
         write_msg(&mut send, &self.hello()).await?;
         send.finish()?;
-        self.run_live(id, conn, name, os, battery, charging).await;
+        self.run_live(id, conn, name, os, services).await;
         Ok(())
       }
       _ => bail!("unexpected first message"),
@@ -234,10 +282,13 @@ impl Engine {
   pub(super) async fn reconnect_loop(self: Arc<Self>) {
     sleep(Duration::from_secs(1)).await;
     loop {
-      let due: Vec<Device> = (self.store.lock().unwrap().devices().iter())
-        .filter(|d| (self.live.lock().unwrap().get(&d.id)).is_none_or(|l| !l.has(Path::Net)))
-        .cloned()
-        .collect();
+      let paired = self.paired();
+      let due: Vec<Device> = {
+        let live = self.live.lock().unwrap();
+        (paired.into_iter())
+          .filter(|d| live.get(&d.id).is_none_or(|l| !l.has(Path::Net)))
+          .collect()
+      };
       for device in due {
         self.spawn_dial(device, false);
       }
@@ -282,13 +333,11 @@ impl Engine {
   /// where we are the side that dials
   fn link_dials_due(&self) -> Vec<Device> {
     let links = self.node.links();
-    (self.store.lock().unwrap().devices().iter())
+    let paired = self.paired();
+    let live = self.live.lock().unwrap();
+    (paired.into_iter())
       .filter(|d| unhex(&d.id).is_ok_and(|p| self.node.id() < p && links.is_linked(&p)))
-      .filter(|d| {
-        (self.live.lock().unwrap().get(&d.id))
-          .is_none_or(|l| !l.has(Path::Usb) && !l.has(Path::Bluetooth))
-      })
-      .cloned()
+      .filter(|d| (live.get(&d.id)).is_none_or(|l| !l.has(Path::Usb) && !l.has(Path::Bluetooth)))
       .collect()
   }
 
@@ -326,14 +375,9 @@ impl Engine {
     write_msg(&mut send, &self.hello()).await?;
     send.finish()?;
     match read_msg(&mut recv).await? {
-      Msg::Hello {
-        name,
-        os,
-        battery,
-        charging,
-      } => {
+      Msg::Hello { name, os, services } => {
         self
-          .run_live(device.id.clone(), conn, name, os, battery, charging)
+          .run_live(device.id.clone(), conn, name, os, services)
           .await;
         Ok(())
       }
@@ -349,12 +393,10 @@ impl Engine {
 
   pub(super) fn hello(&self) -> Msg {
     let s = self.settings();
-    let (battery, charging) = *self.local.lock().unwrap();
     Msg::Hello {
       name: s.name,
       os: s.os,
-      battery,
-      charging,
+      services: self.services.names(),
     }
   }
 
@@ -367,8 +409,7 @@ impl Engine {
     conn: Connection,
     name: String,
     os: String,
-    battery: Option<u8>,
-    charging: bool,
+    services: Vec<String>,
   ) {
     let Some(mut device) = self.store.lock().unwrap().get(&id).cloned() else {
       return;
@@ -383,12 +424,14 @@ impl Engine {
     let status = DeviceStatus {
       device,
       connected: true,
-      battery,
-      charging,
+      battery: None,
+      charging: false,
       via: None,
+      services,
     };
-    let kept = {
+    let (kept, fresh) = {
       let mut live = self.live.lock().unwrap();
+      let fresh = !live.contains_key(&id);
       let entry = live.entry(id.clone()).or_insert_with(|| Live {
         conns: Default::default(),
         status: status.clone(),
@@ -402,7 +445,7 @@ impl Engine {
         Some(old) if !dialed_by_lower(&conn, &me) || dialed_by_lower(old, &me) => None,
         old => Some(old.replace(conn.clone())),
       };
-      match replaces {
+      let kept = match replaces {
         None => {
           close_later(conn.clone());
           None
@@ -411,14 +454,35 @@ impl Engine {
           if let Some(old) = old {
             close_later(old);
           }
-          entry.status = status;
+          // what the device last reported about itself survives a new path
+          let (battery, charging) = (entry.status.battery, entry.status.charging);
+          entry.status = DeviceStatus {
+            battery,
+            charging,
+            ..status
+          };
           Some(entry.snapshot())
         }
-      }
+      };
+      (kept, fresh)
+    };
+    let ctx = PeerCtx {
+      engine: self.clone(),
+      device: id.clone(),
     };
     if let Some(status) = kept {
       info!("{name} connected via {}", via(&conn));
+      self.publish_best(&id);
       self.emit(Event::DeviceConnected(status));
+      if fresh {
+        for (service, hook) in self.services.connected(&ctx) {
+          tokio::spawn(async move {
+            if let Err(e) = hook.await {
+              debug!("{service} on connect: {e:#}");
+            }
+          });
+        }
+      }
     }
 
     let peer = remote_id(&conn);
@@ -431,11 +495,6 @@ impl Engine {
       }
     };
     tokio::pin!(unplugged);
-    let ctx = PeerCtx {
-      engine: self.clone(),
-      device: id.clone(),
-      conn: conn.clone(),
-    };
     loop {
       tokio::select! {
         _ = conn.closed() => break,
@@ -446,7 +505,11 @@ impl Engine {
         }
         stream = conn.accept_bi() => {
           let Ok((send, recv)) = stream else { break };
-          tokio::spawn(peer::dispatch_bi(ctx.clone(), send, recv));
+          tokio::spawn(peer::dispatch_bi(ctx.clone(), conn.clone(), send, recv));
+        }
+        data = conn.read_datagram() => {
+          let Ok(data) = data else { break };
+          peer::dispatch_datagram(&ctx, &data);
         }
       }
     }
@@ -471,9 +534,13 @@ impl Engine {
         _ => None,
       }
     };
+    if left.is_some() {
+      self.publish_best(&id);
+    }
     match left {
       Some(None) => {
         info!("{name} disconnected");
+        self.services.disconnected(&id);
         self.emit(Event::DeviceDisconnected(id))
       }
       Some(Some(status)) => self.emit(Event::DeviceConnected(status)),

@@ -187,7 +187,13 @@ mod tests {
       bluetooth: true,
       background: None,
     };
-    let engine = rt.block_on(Engine::start(settings, dir.path())).unwrap();
+    let engine = rt
+      .block_on(Engine::start(
+        settings,
+        dir.path(),
+        aurora_core::peer::Services::new(),
+      ))
+      .unwrap();
     init(rt.handle().clone(), engine.clone());
 
     // nobody looking and nothing to reach

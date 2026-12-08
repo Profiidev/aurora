@@ -73,6 +73,10 @@ impl AppView {
       Page::Pair => (self.sidebar(cx), self.desktop_pair(cx)),
       Page::Settings => (self.settings_nav(cx), self.desktop_settings(cx)),
     };
+    // an incoming file waits for an answer on every page
+    let offer = self
+      .offer_card(cx)
+      .map(|c| div().pt_6().px_10().max_w(px(760.)).child(c));
     h_flex().items_start().child(nav).child(
       div()
         .id("main")
@@ -80,6 +84,7 @@ impl AppView {
         .min_w_0()
         .h_full()
         .overflow_y_scroll()
+        .children(offer)
         .child(main),
     )
   }
@@ -524,9 +529,11 @@ impl AppView {
           .child(
             Button::new("file")
               .cursor_pointer()
+              .debug_selector(|| "send-file".into())
               .primary()
               .label("Send file")
-              .disabled(true),
+              .disabled(!self.can_send_file())
+              .on_click(cx.listener(|this, _, _, cx| this.send_file(cx))),
           ),
       );
 
@@ -549,16 +556,14 @@ impl AppView {
         ),
       ))
       .child(soon(cx));
+    let saved_to = (self.settings.as_ref())
+      .and_then(|s| s.files_dir.clone())
+      .map(|dir| format!("Saved to {dir}").into());
+    let list = self.transfer_list(5, cx);
     let transfers = card(cx, true)
       .flex_1()
-      .child(card_header(
-        cx,
-        true,
-        "Transfers",
-        Some("Saved to ~/Downloads/Aurora".into()),
-        None,
-      ))
-      .child(soon(cx));
+      .child(card_header(cx, true, "Transfers", saved_to, None))
+      .child(card_content(true).child(list));
     let media = card(cx, true)
       .flex_1()
       .child(card_header(
@@ -769,13 +774,49 @@ impl AppView {
       ],
     );
 
+    let auto_accept = (self.settings.as_ref()).is_some_and(|s| s.files_auto_accept);
+    let dir: SharedString = (self.settings.as_ref())
+      .and_then(|s| s.files_dir.clone())
+      .unwrap_or_default()
+      .into();
+    let files = field_set(
+      cx,
+      "Files",
+      None,
+      [
+        field_row(
+          cx,
+          "Accept files without asking",
+          "Save files from paired devices right away.",
+          Switch::new("files-auto")
+            .cursor_pointer()
+            .checked(auto_accept)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.set_files_auto_accept(*on, cx))),
+        )
+        .into_any_element(),
+        field_row(
+          cx,
+          "Save received files to",
+          &dir,
+          Button::new("files-dir")
+            .cursor_pointer()
+            .outline()
+            .label("Change")
+            .on_click(cx.listener(|this, _, _, cx| this.pick_files_dir(cx))),
+        )
+        .into_any_element(),
+      ],
+    );
+
     let mut page = v_flex()
       .py_8()
       .px_10()
       .gap_8()
       .max_w(px(760.))
       .child(div().text_2xl().font_semibold().child("Settings"))
-      .child(connection);
+      .child(connection)
+      .child(Separator::horizontal())
+      .child(files);
 
     #[cfg(target_os = "linux")]
     if let Some(updater) = crate::updater::updater(cx) {

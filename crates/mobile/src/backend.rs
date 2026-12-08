@@ -8,7 +8,9 @@ use anyhow::Result;
 use aurora_core::{
   config,
   engine::{Engine, Settings},
-  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState},
+  ipc::commands::app_settings,
+  services::Files,
+  types::{AppSettings, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState, Transfer},
 };
 use aurora_ui::Backend;
 use tokio::{runtime::Runtime, sync::broadcast::error::RecvError};
@@ -45,7 +47,13 @@ impl EngineBackend {
       background: BACKGROUND.then_some(loaded.config.mobile.background),
     };
     multicast(settings.discovery);
-    let engine = rt.block_on(Engine::start(settings, dir))?;
+    let engine = rt.block_on(Engine::start(
+      settings,
+      dir,
+      aurora_core::peer::Services::new()
+        .with(aurora_core::services::Battery::default())
+        .with(crate::files::service(dir, loaded.config.files.auto_accept)),
+    ))?;
     #[cfg(target_os = "android")]
     {
       // the IPC client's settings changes reach the engine, not this backend
@@ -66,6 +74,8 @@ impl EngineBackend {
     crate::usb::spawn(rt.handle().clone(), engine.clone());
     #[cfg(target_os = "android")]
     crate::bluetooth::spawn(rt.handle().clone(), engine.clone());
+    #[cfg(target_os = "android")]
+    crate::battery::spawn(rt.handle().clone(), engine.clone());
     Ok(Self {
       rt,
       engine,
@@ -114,14 +124,35 @@ impl Backend for EngineBackend {
     self.rt.block_on(self.engine.unpair(id))
   }
   fn settings(&self) -> Result<AppSettings> {
-    let s = self.engine.settings();
+    let s = app_settings(&self.engine);
     Ok(AppSettings {
-      name: s.name,
-      discovery: s.discovery,
-      usb: USB.then_some(s.usb),
-      bluetooth: Some(s.bluetooth),
-      background: s.background,
+      usb: s.usb.filter(|_| USB),
+      ..s
     })
+  }
+  fn transfers(&self) -> Result<Vec<Transfer>> {
+    Files::list(&self.engine)
+  }
+  fn send_file(&self, device: &str, source: FileSource) -> Result<Transfer> {
+    self.rt.block_on(Files::send(&self.engine, device, source))
+  }
+  fn decide_file(&self, id: u64, accept: bool) -> Result<()> {
+    Files::decide(&self.engine, id, accept)
+  }
+  fn cancel_file(&self, id: u64) -> Result<()> {
+    Files::cancel(&self.engine, id)
+  }
+  fn set_files_auto_accept(&self, on: bool) -> Result<()> {
+    config::set_files_auto_accept(&self.dir, on)?;
+    let files = self.engine.service::<Files>()?;
+    let mut s = files.settings();
+    s.auto_accept = on;
+    files.configure(s);
+    self.engine.config_changed();
+    Ok(())
+  }
+  fn set_files_dir(&self, _dir: &Path) -> Result<()> {
+    anyhow::bail!("the phone picks its own folder")
   }
   fn set_background(&self, on: bool) -> Result<()> {
     anyhow::ensure!(BACKGROUND, "only Android runs in the background");

@@ -1,37 +1,68 @@
-//! Messages between paired devices, registered like the IPC commands.
+//! What paired devices say to each other once connected.
 //!
-//! Each message is a type implementing one of three traits, shared by the
-//! sender and the receiver so both agree on the wire types:
+//! A feature is a [`Service`]: a type that owns its state, registers the
+//! kinds it receives and hears when a device connects or goes. Each binary
+//! picks its services at runtime ([`Services`], passed to `Engine::start`).
+//! Its kinds are types implementing one of:
 //!
 //! - [`PeerMessage`]: one-way, sent with [`Engine::notify`]
 //! - [`PeerRequest`]: answered, sent with [`Engine::request`]
-//! - [`PeerStream`]: a long-lived typed channel, opened with
-//!   [`Engine::open_stream`]
+//! - [`PeerStream`]: a resumable typed channel that can switch to raw bytes,
+//!   opened with [`Engine::open_stream`]; it survives the connection it
+//!   started on (see [`pipe`])
+//! - [`PeerDatagram`]: unreliable and unordered, for real-time data, sent with
+//!   [`Engine::send_datagram`]
 //!
-//! Register the receiving side in [`messages::register_all`]. Every message
-//! travels on its own QUIC stream, whose first frame is an
-//! [`Envelope`](aurora_proto::Envelope) naming the `KIND`. A device that does
-//! not know a kind ignores a message and answers a request or stream with
-//! [`Reply::Unsupported`], so builds of different ages still get along.
+//! Messages and requests travel on their own QUIC stream, whose first frame
+//! is an [`Open`] naming the `KIND` (`service:verb`); if their connection
+//! fails they are retried once on another one. Datagrams carry a fixed
+//! `ID` instead. A device that does not know a kind ignores a message or
+//! datagram and answers a request or stream with [`Reply::Unsupported`];
+//! one the sender may not use answers [`Reply::Denied`]. Peers learn which
+//! services the other side runs from its `Hello` ([`PeerCtx::supports`]).
 
 mod framed;
-pub mod messages;
+pub(crate) mod pipe;
+mod registry;
 
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow, bail};
-use aurora_proto::{Envelope, Reply, decode, encode, read_frame, write_frame};
+use aurora_proto::{Open, Reply, decode, encode, read_frame, write_frame};
 use aurora_transport::{Connection, RecvStream, SendStream};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::timeout;
 use tracing::debug;
 
-pub use self::framed::Framed;
-use crate::{engine::Engine, ipc::command::BoxFuture};
+pub use self::{
+  framed::Framed,
+  pipe::Pipe,
+  registry::{Registrar, Services},
+};
+use crate::engine::Engine;
+pub use crate::engine::Path;
 
-/// Largest envelope a receiver reads
-const MAX_ENVELOPE: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A feature: its state, the kinds it receives and its connection hooks
+pub trait Service: Send + Sync + Sized + 'static {
+  /// Unique, the prefix of its kinds (`NAME:verb`) and its permission scope
+  const NAME: &'static str;
+
+  /// Registers the kinds this service receives
+  fn register(r: &mut Registrar<'_, Self>);
+
+  /// A paired device connected (its first connection came up)
+  fn connected(self: Arc<Self>, ctx: PeerCtx) -> impl Future<Output = Result<()>> + Send {
+    let _ = ctx;
+    async { Ok(()) }
+  }
+
+  /// A paired device lost its last connection
+  fn disconnected(&self, device: &str) {
+    let _ = device;
+  }
+}
 
 /// What a handler knows about where a message came from
 #[derive(Clone)]
@@ -39,109 +70,99 @@ pub struct PeerCtx {
   pub engine: Arc<Engine>,
   /// Hex id of the paired device that sent it
   pub device: String,
-  /// The connection it arrived on
-  pub conn: Connection,
+}
+
+impl PeerCtx {
+  /// How messages reach the device right now, `None` once it is gone
+  pub fn path(&self) -> Option<Path> {
+    self.engine.path(&self.device)
+  }
+
+  /// The device runs service `S`
+  pub fn supports<S: Service>(&self) -> bool {
+    self.engine.supports::<S>(&self.device)
+  }
 }
 
 /// One-way: fire and forget, one QUIC uni stream per message
 pub trait PeerMessage: 'static {
+  type Service: Service;
   const KIND: &'static str;
+  /// QUIC stream priority, higher first
+  const PRIORITY: i32 = 0;
   type Body: Serialize + DeserializeOwned + Send + Sync + 'static;
 
-  fn handle(body: Self::Body, ctx: PeerCtx) -> impl Future<Output = Result<()>> + Send;
+  fn handle(
+    service: Arc<Self::Service>,
+    body: Self::Body,
+    ctx: PeerCtx,
+  ) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Request and response on one bi stream
 pub trait PeerRequest: 'static {
+  type Service: Service;
   const KIND: &'static str;
+  const PRIORITY: i32 = 0;
+  /// How long the sender waits for the answer
+  const TIMEOUT: Duration = REQUEST_TIMEOUT;
   type Req: Serialize + DeserializeOwned + Send + Sync + 'static;
   type Resp: Serialize + DeserializeOwned + Send + 'static;
 
-  fn handle(req: Self::Req, ctx: PeerCtx) -> impl Future<Output = Result<Self::Resp>> + Send;
+  fn handle(
+    service: Arc<Self::Service>,
+    req: Self::Req,
+    ctx: PeerCtx,
+  ) -> impl Future<Output = Result<Self::Resp>> + Send;
 }
 
-/// A long-lived bi stream: the opener sends a `Header`, then both sides send
-/// typed frames, `Up` from the opener and `Down` from the handler
+/// A long-lived resumable channel: the opener sends a `Header`, then both
+/// sides send typed frames, `Up` from the opener and `Down` from the handler,
+/// or switch to raw bytes with [`Framed::into_pipe`]. Dropping it before
+/// `finish` resets it on both sides.
 pub trait PeerStream: 'static {
+  type Service: Service;
   const KIND: &'static str;
+  const PRIORITY: i32 = 0;
   type Header: Serialize + DeserializeOwned + Send + Sync + 'static;
   type Up: Serialize + DeserializeOwned + Send + 'static;
   type Down: Serialize + DeserializeOwned + Send + 'static;
 
   fn handle(
+    service: Arc<Self::Service>,
     header: Self::Header,
     ctx: PeerCtx,
     channel: Framed<Self::Down, Self::Up>,
   ) -> impl Future<Output = Result<()>> + Send;
 }
 
-type NotifyFn = Arc<dyn Fn(Vec<u8>, PeerCtx) -> BoxFuture<Result<()>> + Send + Sync>;
-type RequestFn = Arc<dyn Fn(Vec<u8>, PeerCtx) -> BoxFuture<Result<Vec<u8>>> + Send + Sync>;
-type StreamFn =
-  Arc<dyn Fn(Vec<u8>, PeerCtx, SendStream, RecvStream) -> BoxFuture<Result<()>> + Send + Sync>;
+/// Unreliable, unordered, one QUIC datagram each: for real-time data where a
+/// late packet is worthless. Bodies must fit the connection's datagram size
+/// (about 1.2 KB).
+pub trait PeerDatagram: 'static {
+  type Service: Service;
+  /// Unique over all services; registering two with one id panics
+  const ID: u16;
+  type Body: Serialize + DeserializeOwned + Send + Sync + 'static;
 
-#[derive(Clone)]
-enum Handler {
-  Notify(NotifyFn),
-  Request(RequestFn),
-  Stream(StreamFn),
-}
-
-/// The messages this device answers, by kind
-#[derive(Default)]
-pub struct PeerRegistry {
-  handlers: HashMap<&'static str, Handler>,
-}
-
-impl PeerRegistry {
-  pub fn register<M: PeerMessage>(&mut self) -> &mut Self {
-    let f: NotifyFn =
-      Arc::new(|body, ctx| Box::pin(async move { M::handle(decode(&body)?, ctx).await }));
-    self.insert(M::KIND, Handler::Notify(f))
-  }
-
-  pub fn register_request<R: PeerRequest>(&mut self) -> &mut Self {
-    let f: RequestFn =
-      Arc::new(|body, ctx| Box::pin(async move { encode(&R::handle(decode(&body)?, ctx).await?) }));
-    self.insert(R::KIND, Handler::Request(f))
-  }
-
-  pub fn register_stream<S: PeerStream>(&mut self) -> &mut Self {
-    let f: StreamFn = Arc::new(|body, ctx, send, recv| {
-      Box::pin(async move { S::handle(decode(&body)?, ctx, Framed::new(send, recv)).await })
-    });
-    self.insert(S::KIND, Handler::Stream(f))
-  }
-
-  fn insert(&mut self, kind: &'static str, handler: Handler) -> &mut Self {
-    assert!(
-      self.handlers.insert(kind, handler).is_none(),
-      "peer message {kind} registered twice"
-    );
-    self
-  }
-
-  fn get(&self, kind: &str) -> Option<Handler> {
-    self.handlers.get(kind).cloned()
-  }
-}
-
-async fn read_envelope(recv: &mut RecvStream) -> Result<Envelope> {
-  let env: Envelope = read_frame(recv).await?;
-  if env.body.len() > MAX_ENVELOPE {
-    bail!("envelope too large");
-  }
-  Ok(env)
+  /// Runs on the connection's receive loop: hand work off, do not block
+  fn handle(service: &Arc<Self::Service>, body: Self::Body, ctx: &PeerCtx) -> Result<()>;
 }
 
 /// Serves an incoming uni stream: a one-way message
 pub(crate) async fn dispatch_uni(ctx: PeerCtx, mut recv: RecvStream) {
   let res = async {
-    let env = read_envelope(&mut recv).await?;
-    match ctx.engine.peers().get(&env.kind) {
-      Some(Handler::Notify(f)) => f(env.body, ctx.clone()).await,
-      _ => {
-        debug!("ignored unknown message {}", env.kind);
+    let Open::Message { kind, body } = read_frame(&mut recv).await? else {
+      bail!("not a message on a uni stream");
+    };
+    match ctx.engine.services().notify_handler(&kind) {
+      Some((service, f)) if ctx.engine.allowed(&ctx.device, service) => f(body, ctx.clone()).await,
+      Some(_) => {
+        debug!("denied message {kind}");
+        Ok(())
+      }
+      None => {
+        debug!("ignored unknown message {kind}");
         Ok(())
       }
     }
@@ -152,30 +173,47 @@ pub(crate) async fn dispatch_uni(ctx: PeerCtx, mut recv: RecvStream) {
   }
 }
 
-/// Serves an incoming bi stream: a request or a stream
-pub(crate) async fn dispatch_bi(ctx: PeerCtx, mut send: SendStream, mut recv: RecvStream) {
+/// Serves an incoming bi stream: a request, a stream or a resume
+pub(crate) async fn dispatch_bi(
+  ctx: PeerCtx,
+  conn: Connection,
+  mut send: SendStream,
+  mut recv: RecvStream,
+) {
   let res = async {
-    let env = read_envelope(&mut recv).await?;
-    match ctx.engine.peers().get(&env.kind) {
-      Some(Handler::Request(f)) => {
-        let reply = match f(env.body, ctx.clone()).await {
-          Ok(body) => Reply::Ok(body),
-          Err(e) => Reply::Err(format!("{e:#}")),
+    let services = ctx.engine.services();
+    match read_frame(&mut recv).await? {
+      Open::Request { kind, body } => {
+        let reply = match services.request_handler(&kind) {
+          None => Reply::Unsupported,
+          Some((service, _)) if !ctx.engine.allowed(&ctx.device, service) => Reply::Denied,
+          Some((_, f)) => match f(body, ctx.clone()).await {
+            Ok(body) => Reply::Ok(body),
+            Err(e) => Reply::Err(format!("{e:#}")),
+          },
         };
         write_frame(&mut send, &reply).await?;
         send.finish()?;
         Ok(())
       }
-      Some(Handler::Stream(f)) => {
+      Open::Stream { kind, sid, header } => {
+        let (f, priority) = match services.stream_handler(&kind) {
+          Some((service, _, _)) if !ctx.engine.allowed(&ctx.device, service) => {
+            return refuse(send, Reply::Denied).await;
+          }
+          Some((_, f, priority)) => (f, priority),
+          None => return refuse(send, Reply::Unsupported).await,
+        };
         write_frame(&mut send, &Reply::Ok(Vec::new())).await?;
-        f(env.body, ctx.clone(), send, recv).await
+        let pipe = (ctx.engine.pipes()).accepted(&ctx.device, sid, priority, (send, recv, conn));
+        f(header, ctx.clone(), pipe).await
       }
-      _ => {
-        debug!("unsupported request {}", env.kind);
-        write_frame(&mut send, &Reply::Unsupported).await?;
-        send.finish()?;
-        Ok(())
+      Open::Resume { sid, have } => {
+        (ctx.engine.pipes())
+          .resume(&ctx.device, sid, have, (send, recv, conn))
+          .await
       }
+      Open::Message { .. } => bail!("message on a bi stream"),
     }
   }
   .await;
@@ -184,11 +222,27 @@ pub(crate) async fn dispatch_bi(ctx: PeerCtx, mut send: SendStream, mut recv: Re
   }
 }
 
-fn envelope<T: Serialize>(kind: &str, body: &T) -> Result<Envelope> {
-  Ok(Envelope {
-    kind: kind.into(),
-    body: encode(body)?,
-  })
+async fn refuse(mut send: SendStream, reply: Reply) -> Result<()> {
+  write_frame(&mut send, &reply).await?;
+  send.finish()?;
+  Ok(())
+}
+
+/// Serves an incoming datagram: a two byte id, then the body
+pub(crate) fn dispatch_datagram(ctx: &PeerCtx, data: &[u8]) {
+  let res = (|| {
+    let (id, body) = data
+      .split_first_chunk::<2>()
+      .ok_or_else(|| anyhow!("short datagram"))?;
+    let id = u16::from_be_bytes(*id);
+    match ctx.engine.services().datagram_handler(id) {
+      Some((service, f)) if ctx.engine.allowed(&ctx.device, service) => f(body, ctx),
+      _ => Ok(()),
+    }
+  })();
+  if let Err(e) = res {
+    debug!("datagram from {}: {e:#}", ctx.device);
+  }
 }
 
 fn check(kind: &str, reply: Reply) -> Result<Vec<u8>> {
@@ -196,56 +250,129 @@ fn check(kind: &str, reply: Reply) -> Result<Vec<u8>> {
     Reply::Ok(body) => Ok(body),
     Reply::Err(e) => Err(anyhow!("{kind}: {e}")),
     Reply::Unsupported => Err(anyhow!("{kind} is not supported by the device")),
+    Reply::Denied => Err(anyhow!("{kind} is not allowed by the device")),
   }
 }
 
-/// Sends `M` on `conn`, for when the device is no longer in the live table
+/// Sends a message on `conn`, for when the device is no longer in the live
+/// table
 pub(crate) async fn notify_on<M: PeerMessage>(conn: &Connection, body: &M::Body) -> Result<()> {
+  let open = Open::Message {
+    kind: M::KIND.into(),
+    body: encode(body)?,
+  };
   let mut send = conn.open_uni().await?;
-  write_frame(&mut send, &envelope(M::KIND, body)?).await?;
+  let _ = send.set_priority(M::PRIORITY);
+  write_frame(&mut send, &open).await?;
   send.finish()?;
   Ok(())
 }
 
-impl Engine {
-  fn conn_for(&self, device: &str) -> Result<Connection> {
-    self
-      .live_conn(device)
-      .ok_or_else(|| anyhow!("device is not connected"))
+/// Runs `attempt` on the best connection to `device`, and once more on the
+/// next one if the connection failed. `attempt`'s outer error is a broken
+/// connection, its inner one the device's answer.
+async fn with_retry<T, F>(
+  engine: &Engine,
+  device: &str,
+  attempt: impl Fn(Connection) -> F,
+) -> Result<T>
+where
+  F: Future<Output = Result<Result<T>>>,
+{
+  let conns = engine.conns(device);
+  let mut last = anyhow!("device is not connected");
+  for conn in conns.into_iter().take(2) {
+    match attempt(conn).await {
+      Ok(res) => return res,
+      Err(e) => last = e,
+    }
   }
+  Err(last)
+}
 
+impl Engine {
   /// Sends a one-way message to a connected device
   pub async fn notify<M: PeerMessage>(&self, device: &str, body: &M::Body) -> Result<()> {
-    notify_on::<M>(&self.conn_for(device)?, body).await
+    with_retry(self, device, |conn| async move {
+      notify_on::<M>(&conn, body).await.map(Ok)
+    })
+    .await
+  }
+
+  /// [`Engine::notify`] to every connected device
+  pub async fn notify_all<M: PeerMessage>(&self, body: &M::Body) {
+    for device in self.connected() {
+      if let Err(e) = self.notify::<M>(&device, body).await {
+        debug!("{} to {device}: {e:#}", M::KIND);
+      }
+    }
   }
 
   /// Asks a connected device and waits for its answer
   pub async fn request<R: PeerRequest>(&self, device: &str, req: &R::Req) -> Result<R::Resp> {
-    let conn = self.conn_for(device)?;
-    timeout(REQUEST_TIMEOUT, async {
+    let open = Open::Request {
+      kind: R::KIND.into(),
+      body: encode(req)?,
+    };
+    let open = &open;
+    with_retry(self, device, |conn| async move {
       let (mut send, mut recv) = conn.open_bi().await?;
-      write_frame(&mut send, &envelope(R::KIND, req)?).await?;
+      let _ = send.set_priority(R::PRIORITY);
+      write_frame(&mut send, open).await?;
       send.finish()?;
-      let reply: Reply = read_frame(&mut recv).await?;
-      decode(&check(R::KIND, reply)?)
+      // a timeout is the device's answer: asking again would wait twice
+      let reply = match timeout(R::TIMEOUT, read_frame::<_, Reply>(&mut recv)).await {
+        Ok(reply) => reply?,
+        Err(_) => return Ok(Err(anyhow!("{} timed out", R::KIND))),
+      };
+      Ok(check(R::KIND, reply).and_then(|body| decode(&body)))
     })
     .await
-    .map_err(|_| anyhow!("{} timed out", R::KIND))?
   }
 
-  /// Opens a typed channel to a connected device's `S` handler
+  /// Opens a resumable typed channel to a connected device's `S` handler
   pub async fn open_stream<S: PeerStream>(
     &self,
     device: &str,
     header: &S::Header,
   ) -> Result<Framed<S::Up, S::Down>> {
-    let conn = self.conn_for(device)?;
-    let (mut send, mut recv) = conn.open_bi().await?;
-    write_frame(&mut send, &envelope(S::KIND, header)?).await?;
-    let reply = timeout(REQUEST_TIMEOUT, read_frame::<_, Reply>(&mut recv))
-      .await
-      .map_err(|_| anyhow!("{} timed out", S::KIND))??;
-    check(S::KIND, reply)?;
-    Ok(Framed::new(send, recv))
+    let sid = self.next_sid();
+    let open = Open::Stream {
+      kind: S::KIND.into(),
+      sid,
+      header: encode(header)?,
+    };
+    let open = &open;
+    let carrier = with_retry(self, device, |conn| async move {
+      let (mut send, mut recv) = conn.open_bi().await?;
+      // once the open may have arrived, another try could start the
+      // handler twice
+      let opened = async {
+        let _ = send.set_priority(S::PRIORITY);
+        write_frame(&mut send, open).await?;
+        match timeout(REQUEST_TIMEOUT, read_frame::<_, Reply>(&mut recv)).await {
+          Ok(reply) => check(S::KIND, reply?),
+          Err(_) => Err(anyhow!("{} timed out", S::KIND)),
+        }
+      };
+      Ok(opened.await.map(|_| (send, recv, conn)))
+    })
+    .await?;
+    let pipe = (self.pipes()).opened(sid, S::PRIORITY, carrier, self.best_conn(device));
+    Ok(Framed::new(pipe))
+  }
+
+  /// Sends a datagram to a connected device on its best connection
+  pub fn send_datagram<D: PeerDatagram>(&self, device: &str, body: &D::Body) -> Result<()> {
+    let conn =
+      (self.conns(device).into_iter().next()).ok_or_else(|| anyhow!("device is not connected"))?;
+    let mut buf = D::ID.to_be_bytes().to_vec();
+    buf.extend(encode(body)?);
+    let max = conn.max_datagram_size().unwrap_or(0);
+    if buf.len() > max {
+      bail!("datagram of {} bytes over the limit of {max}", buf.len());
+    }
+    conn.send_datagram(buf.into())?;
+    Ok(())
   }
 }

@@ -393,29 +393,43 @@ impl AppView {
     let Some(d) = self.selected_device().cloned() else {
       return div();
     };
-    let tiles = ACTIONS.chunks(3).map(|row| {
-      h_flex()
-        .gap(px(10.))
-        .children(row.iter().map(|(label, name)| {
-          v_flex()
-            .flex_1()
-            .min_h(px(84.))
-            .py_3()
-            .px_2()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .rounded(px(14.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .opacity(0.5)
-            .text_xs()
-            .text_center()
-            .child(icon(*name))
-            .child(*label)
-        }))
-    });
+    let can_send = self.can_send_file();
+    let tiles: Vec<_> = ACTIONS
+      .chunks(3)
+      .map(|row| {
+        h_flex()
+          .gap(px(10.))
+          .children(row.iter().map(|(label, name)| {
+            // only sending files works so far
+            let live = *label == "Send file" && can_send;
+            v_flex()
+              .id(*label)
+              .flex_1()
+              .min_h(px(84.))
+              .py_3()
+              .px_2()
+              .items_center()
+              .justify_center()
+              .gap_2()
+              .rounded(px(14.))
+              .border_1()
+              .border_color(cx.theme().border)
+              .bg(cx.theme().popover)
+              .when(!live, |t| t.opacity(0.5))
+              .when(live, |t| {
+                t.cursor_pointer()
+                  .debug_selector(|| "send-file".into())
+                  .on_click(cx.listener(|this, _, _, cx| this.send_file(cx)))
+              })
+              .text_xs()
+              .text_center()
+              .child(icon(*name))
+              .child(*label)
+          }))
+      })
+      .collect();
+    let offer = self.offer_card(cx);
+    let transfers = self.transfer_list(3, cx);
     let section = |cx: &Context<Self>, title: String| {
       div()
         .text_size(px(13.))
@@ -441,7 +455,14 @@ impl AppView {
               .child(h_flex().child(badge(crate::app::connection_label(&d), false))),
           ),
       )
+      .children(offer)
       .child(v_flex().gap(px(10.)).children(tiles))
+      .child(
+        v_flex()
+          .gap_2()
+          .child(section(cx, "Transfers".into()))
+          .child(transfers),
+      )
       .child(
         v_flex()
           .gap_2()
@@ -588,6 +609,21 @@ impl AppView {
         .into_any_element(),
       );
     }
+    let auto_accept = (self.settings.as_ref()).is_some_and(|s| s.files_auto_accept);
+    rows.push(
+      field_row(
+        cx,
+        "Accept files without asking",
+        "Save files from your computer to Downloads/Aurora right away.",
+        div().debug_selector(|| "files-auto-settings".into()).child(
+          Switch::new("files-auto-settings")
+            .cursor_pointer()
+            .checked(auto_accept)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.set_files_auto_accept(*on, cx))),
+        ),
+      )
+      .into_any_element(),
+    );
     let phone = field_set(cx, "This phone", None, rows);
     let features = field_set(
       cx,
@@ -755,6 +791,9 @@ mod tests {
     click(vcx, "tab-Settings");
     vcx.read_entity(&app, |a, _| assert!(a.page == Page::Settings));
     assert!(shown(vcx, "device-picker") && shown(vcx, "discovery-settings"));
+    // a tall phone: the unpair button sits below the fold
+    vcx.simulate_resize(gpui::size(gpui::px(400.), gpui::px(2400.)));
+    draw(vcx);
     click(vcx, "unpair");
     assert!(fake.calls().contains(&"unpair a".to_string()));
     click(vcx, "tab-Home");

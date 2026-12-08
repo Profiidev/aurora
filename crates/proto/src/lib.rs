@@ -6,16 +6,16 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 3;
-pub const ALPN: &[u8] = b"aurora/3";
+pub const PROTOCOL_VERSION: u32 = 4;
+pub const ALPN: &[u8] = b"aurora/4";
 
-const MAX_FRAME: u32 = 64 * 1024;
+pub const MAX_FRAME: u32 = 64 * 1024;
 
 pub type Id = [u8; 32];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-/// Handshakes: pairing, the session `Hello` and the nearby `Who`. Everything
-/// a session carries afterwards is an [`Envelope`].
+/// Handshakes: pairing, the session `Hello` and the nearby `Who`. Every
+/// stream a session opens afterwards starts with an [`Open`].
 pub enum Msg {
   /// First message of a pairing stream, sent by the dialer
   PairHello {
@@ -41,8 +41,8 @@ pub enum Msg {
   Hello {
     name: String,
     os: String,
-    battery: Option<u8>,
-    charging: bool,
+    /// Names of the services the sender runs
+    services: Vec<String>,
   },
   /// Answer to a [`Msg::Hello`] from a device we no longer know
   Unpair,
@@ -55,23 +55,54 @@ pub enum Msg {
   },
 }
 
-/// First frame of every stream in a session between paired devices: which
-/// registered message it carries and its postcard body
+/// First frame of every stream in a session between paired devices
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Envelope {
-  /// `area:verb`, like the IPC commands
-  pub kind: String,
-  pub body: Vec<u8>,
+pub enum Open {
+  /// One-way, on a uni stream. `kind` is `service:verb`.
+  Message { kind: String, body: Vec<u8> },
+  /// Answered with one [`Reply`] on the same bi stream
+  Request { kind: String, body: Vec<u8> },
+  /// A resumable stream: answered with a [`Reply`], then [`Seg`]s both ways.
+  /// `sid` is chosen by the opener, unique among its streams to this device.
+  Stream {
+    kind: String,
+    sid: u64,
+    header: Vec<u8>,
+  },
+  /// Carries stream `sid` on, here, after its connection broke or a better
+  /// one came up. `have`: bytes the opener received so far. Answered with
+  /// [`Reply::Ok`] holding the acceptor's own `have` as postcard `u64`.
+  Resume { sid: u64, have: u64 },
 }
 
-/// Answer to a request [`Envelope`]
+/// Answer to a request or stream [`Open`]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum Reply {
   Ok(Vec<u8>),
   Err(String),
   /// The receiver has no handler for this kind (an older or newer build)
   Unsupported,
+  /// The receiver does not allow this device to use the kind's service
+  Denied,
 }
+
+/// One piece of a resumable stream, after its [`Open::Stream`] or
+/// [`Open::Resume`]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Seg {
+  /// The next bytes of the sender's direction
+  Data(Vec<u8>),
+  /// The sender received this many bytes of the other direction in total
+  Ack(u64),
+  /// The sender's direction ends after the bytes before this. Counts as
+  /// one byte for [`Seg::Ack`], so acking it shows it arrived.
+  Fin,
+  /// The sender gave up on the stream; no resume follows
+  Reset(String),
+}
+
+/// Largest [`Seg::Data`] payload, well below [`MAX_FRAME`]
+pub const MAX_SEG: usize = 32 * 1024;
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
   Ok(postcard::to_stdvec(value)?)
@@ -137,23 +168,47 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn envelopes_and_replies_round_trip() {
+  async fn opens_replies_and_segs_round_trip() {
     let (mut a, mut b) = tokio::io::duplex(1024);
-    let env = Envelope {
-      kind: "status:battery".into(),
+    let open = Open::Message {
+      kind: "battery:status".into(),
       body: encode(&(Some(80u8), true)).unwrap(),
     };
-    write_frame(&mut a, &env).await.unwrap();
-    let got: Envelope = read_frame(&mut b).await.unwrap();
-    assert_eq!(got, env);
+    write_frame(&mut a, &open).await.unwrap();
+    let got: Open = read_frame(&mut b).await.unwrap();
+    assert_eq!(got, open);
+    let Open::Message { body, .. } = got else {
+      unreachable!()
+    };
     assert_eq!(
-      decode::<(Option<u8>, bool)>(&got.body).unwrap(),
+      decode::<(Option<u8>, bool)>(&body).unwrap(),
       (Some(80), true)
     );
+    for open in [
+      Open::Stream {
+        kind: "files:send".into(),
+        sid: 7,
+        header: vec![1],
+      },
+      Open::Resume { sid: 7, have: 99 },
+    ] {
+      write_frame(&mut a, &open).await.unwrap();
+      assert_eq!(read_frame::<_, Open>(&mut b).await.unwrap(), open);
+    }
+    for seg in [
+      Seg::Data(vec![1, 2]),
+      Seg::Ack(3),
+      Seg::Fin,
+      Seg::Reset("x".into()),
+    ] {
+      write_frame(&mut a, &seg).await.unwrap();
+      assert_eq!(read_frame::<_, Seg>(&mut b).await.unwrap(), seg);
+    }
     for reply in [
       Reply::Ok(vec![1]),
       Reply::Err("no".into()),
       Reply::Unsupported,
+      Reply::Denied,
     ] {
       write_frame(&mut a, &reply).await.unwrap();
       assert_eq!(read_frame::<_, Reply>(&mut b).await.unwrap(), reply);

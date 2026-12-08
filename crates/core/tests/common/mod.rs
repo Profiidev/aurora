@@ -2,8 +2,11 @@
 
 use std::{sync::Arc, time::Duration};
 
+use anyhow::Result;
 use aurora_core::{
   engine::{Engine, Settings},
+  peer::{Framed, PeerCtx, PeerStream, Registrar, Service, Services},
+  services::Battery,
   types::Event,
 };
 use aurora_transport::LinkKind;
@@ -23,10 +26,17 @@ pub fn settings(name: &str) -> Settings {
   }
 }
 
+/// What the engines in tests run unless a test says otherwise
+pub fn services() -> Services {
+  Services::new().with(Battery::default())
+}
+
 pub async fn engine(name: &str) -> (Arc<Engine>, tempfile::TempDir) {
   let dir = tempfile::tempdir().unwrap();
   (
-    Engine::start(settings(name), dir.path()).await.unwrap(),
+    Engine::start(settings(name), dir.path(), services())
+      .await
+      .unwrap(),
     dir,
   )
 }
@@ -68,8 +78,25 @@ pub async fn pair_via(desktop: &Arc<Engine>, phone: &Arc<Engine>, target: &str) 
 
 /// Pairs over the desktop's pairing link and waits until both are connected
 pub async fn paired() -> (Arc<Engine>, Arc<Engine>, [tempfile::TempDir; 2]) {
-  let (desktop, d) = engine("desktop").await;
-  let (phone, p) = engine("phone").await;
+  paired_with(services).await
+}
+
+/// [`paired`] with both engines running `services`
+pub async fn paired_with(
+  services: impl Fn() -> Services,
+) -> (Arc<Engine>, Arc<Engine>, [tempfile::TempDir; 2]) {
+  let start = |name: &'static str| {
+    let services = services();
+    async move {
+      let dir = tempfile::tempdir().unwrap();
+      let e = Engine::start(settings(name), dir.path(), services)
+        .await
+        .unwrap();
+      (e, dir)
+    }
+  };
+  let (desktop, d) = start("desktop").await;
+  let (phone, p) = start("phone").await;
   let mut dev = desktop.events();
   let info = desktop.start_pairing().unwrap();
   pair_via(&desktop, &phone, &info.link).await;
@@ -95,4 +122,73 @@ pub fn link(kind: LinkKind, a: &Engine, b: &Engine) -> JoinHandle<()> {
   tokio::spawn(async move {
     let _ = tokio::join!(la.attach(kind, xr, xw), lb.attach(kind, yr, yw));
   })
+}
+
+/// Hex id of an engine, as other engines address it
+pub fn id_of(e: &Engine) -> String {
+  aurora_core::pairing::hex(&e.id())
+}
+
+/// Bulk data for the tests: [`Sink`]
+pub struct Bulk;
+
+impl Service for Bulk {
+  const NAME: &'static str = "bulk";
+
+  fn register(r: &mut Registrar<'_, Self>) {
+    r.stream::<Sink>();
+  }
+}
+
+/// Reads raw bytes to the end and answers with their BLAKE3 hash
+pub struct Sink;
+
+impl PeerStream for Sink {
+  type Service = Bulk;
+  const KIND: &'static str = "bulk:sink";
+  type Header = ();
+  type Up = ();
+  type Down = ();
+
+  async fn handle(_: Arc<Bulk>, (): (), _ctx: PeerCtx, ch: Framed<(), ()>) -> Result<()> {
+    let mut pipe = ch.into_pipe();
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+      let n = pipe.read(&mut buf).await?;
+      if n == 0 {
+        break;
+      }
+      hasher.update(&buf[..n]);
+    }
+    pipe.write_all(hasher.finalize().as_bytes()).await?;
+    pipe.finish();
+    pipe.flushed().await
+  }
+}
+
+/// [`services`] with [`Bulk`]
+pub fn with_bulk() -> Services {
+  services().with(Bulk)
+}
+
+/// Sends `len` bytes to the other side's [`Sink`] and checks the hash it
+/// answers with
+pub async fn sink(from: &Engine, to: &Engine, len: usize) {
+  let ch = from.open_stream::<Sink>(&id_of(to), &()).await.unwrap();
+  let mut pipe = ch.into_pipe();
+  let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+  let transfer = async {
+    for chunk in data.chunks(1 << 20) {
+      pipe.write_all(chunk).await.unwrap();
+    }
+    pipe.finish();
+    let mut hash = [0u8; 32];
+    assert!(pipe.read_exact(&mut hash).await.unwrap());
+    hash
+  };
+  let hash = timeout(Duration::from_secs(90), transfer)
+    .await
+    .expect("transfer timed out");
+  assert_eq!(&hash, blake3::hash(&data).as_bytes());
 }

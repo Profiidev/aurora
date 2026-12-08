@@ -14,7 +14,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use crate::engine::Settings;
+use crate::{engine::Settings, services::files::FilesSettings};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +25,7 @@ pub struct Config {
   pub transport: TransportConfig,
   pub mobile: MobileConfig,
   pub update: UpdateConfig,
+  pub files: FilesConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -69,6 +70,16 @@ pub struct MobileConfig {
   pub background: bool,
 }
 
+/// Received files
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesConfig {
+  /// Save offered files without asking
+  pub auto_accept: bool,
+  /// Where they go; `~/Downloads/Aurora` when unset. Desktop only.
+  pub dir: Option<PathBuf>,
+}
+
 /// Desktop GUI only: self update of the deb and AppImage
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -111,6 +122,24 @@ impl Default for PairingConfig {
 }
 
 impl Config {
+  pub fn files(&self) -> FilesSettings {
+    let dir = match &self.files.dir {
+      Some(dir) if dir.is_absolute() => dir.clone(),
+      Some(dir) => {
+        warn!(
+          "[files] dir {} is not absolute; using the default",
+          dir.display()
+        );
+        crate::services::files::default_dir()
+      }
+      None => crate::services::files::default_dir(),
+    };
+    FilesSettings {
+      auto_accept: self.files.auto_accept,
+      dir,
+    }
+  }
+
   pub fn settings(&self) -> Settings {
     Settings {
       name: self.device.name.clone().unwrap_or_else(host_name),
@@ -194,13 +223,25 @@ pub fn set_auto_update(dir: &Path, enabled: bool) -> Result<()> {
   set_flag(dir, "update", "auto", enabled)
 }
 
+pub fn set_files_auto_accept(dir: &Path, enabled: bool) -> Result<()> {
+  set_flag(dir, "files", "auto_accept", enabled)
+}
+
+pub fn set_files_dir(dir: &Path, files: &Path) -> Result<()> {
+  set_value(dir, "files", "dir", files.display().to_string().into())
+}
+
 fn set_flag(dir: &Path, section: &str, key: &str, value: bool) -> Result<()> {
+  set_value(dir, section, key, value.into())
+}
+
+fn set_value(dir: &Path, section: &str, key: &str, value: toml::Value) -> Result<()> {
   update_state(dir, |table| {
     let section = table
       .entry(section)
       .or_insert_with(|| toml::Value::Table(Default::default()));
     if let Some(section) = section.as_table_mut() {
-      section.insert(key.into(), value.into());
+      section.insert(key.into(), value);
     }
   })
 }
@@ -361,6 +402,28 @@ mod tests {
     assert!(!config.pairing.discovery);
     assert_eq!(config.network.port, Some(4000));
     assert_eq!(unknown, ["network.typo"]);
+  }
+
+  #[test]
+  fn files_settings_round_trip_and_need_an_absolute_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    set_files_auto_accept(dir.path(), true).unwrap();
+    set_files_dir(dir.path(), Path::new("/data/in")).unwrap();
+    let state = dir.path().join("settings.toml");
+    let config = read_from(dir.path(), &state, std::iter::empty())
+      .unwrap()
+      .config;
+    let files = config.files();
+    assert!(files.auto_accept);
+    assert_eq!(files.dir, Path::new("/data/in"));
+    let relative = Config {
+      files: FilesConfig {
+        dir: Some("in".into()),
+        ..Default::default()
+      },
+      ..Default::default()
+    };
+    assert_eq!(relative.files().dir, crate::services::files::default_dir());
   }
 
   #[test]

@@ -265,6 +265,7 @@ impl Engine {
       paired_at: now(),
       relay: peer.hints.relay,
       addrs: peer.hints.addrs,
+      services: None,
     };
     self.store.lock().unwrap().insert(device.clone())?;
     Ok(Some(device))
