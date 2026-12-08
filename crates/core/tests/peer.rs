@@ -254,6 +254,20 @@ async fn raw_streams_carry_more_than_the_replay_budget() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn writing_after_finish_fails_locally() {
+  let (desktop, phone, _dirs) = paired_with(with_test).await;
+  let mut pipe = (phone.open_stream::<Sink>(&id_of(&desktop), &()).await)
+    .unwrap()
+    .into_pipe();
+  pipe.write_all(b"x").await.unwrap();
+  pipe.finish();
+  assert!(pipe.write_all(b"y").await.is_err());
+  let mut hash = [0u8; 32];
+  assert!(pipe.read_exact(&mut hash).await.unwrap());
+  assert_eq!(&hash, blake3::hash(b"x").as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn dropping_an_unfinished_stream_leaves_others_alone() {
   let (desktop, phone, _dirs) = paired_with(with_test).await;
   let did = id_of(&desktop);

@@ -160,6 +160,9 @@ impl Pipe {
           if let Some(e) = &st.failed {
             return Some(Err(anyhow!("{e}")));
           }
+          if st.fin {
+            return Some(Err(anyhow!("write after finish")));
+          }
           let room = PIPE_CAP - st.out.len();
           (room > 0).then_some(Ok(room))
         })
@@ -399,8 +402,9 @@ enum Outcome {
   Done,
   Broken,
   Failed(String),
-  /// The acceptor got a resume on another stream
-  Moved(Carrier),
+  /// The acceptor got a resume on another stream, answered only once the
+  /// old stream stopped: its reader must not count bytes past our `have`
+  Moved(Resumption),
 }
 
 async fn drive(shared: Arc<Shared>, first: Carrier, priority: i32, mut role: Role) {
@@ -420,7 +424,7 @@ async fn drive(shared: Arc<Shared>, first: Carrier, priority: i32, mut role: Rol
     let _ = c.send.set_priority(priority);
     let outcome = tokio::select! {
       o = carry(&shared, &mut c.send, &mut c.recv) => o,
-      o = interrupt(&shared, &c.conn, &mut role) => o,
+      o = interrupt(&c.conn, &mut role) => o,
     };
     match outcome {
       Outcome::Done => {
@@ -433,16 +437,20 @@ async fn drive(shared: Arc<Shared>, first: Carrier, priority: i32, mut role: Rol
         shared.fail(why);
         break;
       }
-      Outcome::Broken | Outcome::Moved(_) if shared.state.lock().unwrap().complete() => {
+      Outcome::Broken if shared.state.lock().unwrap().complete() => {
         let _ = c.send.finish();
         break;
       }
       Outcome::Broken => {
         let _ = c.send.reset(0u32.into());
       }
-      Outcome::Moved(next) => {
+      Outcome::Moved(r) => {
         let _ = c.send.reset(0u32.into());
-        carrier = Some(next);
+        match answer_resume(&shared, r).await {
+          Ok(next) => carrier = Some(next),
+          // that stream broke too; wait for the next resume
+          Err(e) => debug!("resume failed: {e:#}"),
+        }
       }
     }
   }
@@ -545,7 +553,7 @@ fn next_job<const LATE: bool>(st: &mut State) -> Option<Job> {
 
 /// Ends the current stream from outside: the opener saw a better
 /// connection than `conn` come up, or the acceptor got a resume
-async fn interrupt(shared: &Shared, conn: &Connection, role: &mut Role) -> Outcome {
+async fn interrupt(conn: &Connection, role: &mut Role) -> Outcome {
   match role {
     Role::Opener { best, .. } => loop {
       let better = best
@@ -560,10 +568,7 @@ async fn interrupt(shared: &Shared, conn: &Connection, role: &mut Role) -> Outco
       }
     },
     Role::Acceptor(rx) => match rx.recv().await {
-      Some(r) => match answer_resume(shared, r).await {
-        Ok(next) => Outcome::Moved(next),
-        Err(e) => Outcome::Failed(format!("{e:#}")),
-      },
+      Some(r) => Outcome::Moved(r),
       None => std::future::pending().await,
     },
   }

@@ -345,13 +345,17 @@ impl Engine {
     let open = &open;
     let carrier = with_retry(self, device, |conn| async move {
       let (mut send, mut recv) = conn.open_bi().await?;
-      let _ = send.set_priority(S::PRIORITY);
-      write_frame(&mut send, open).await?;
-      let reply = match timeout(REQUEST_TIMEOUT, read_frame::<_, Reply>(&mut recv)).await {
-        Ok(reply) => reply?,
-        Err(_) => return Ok(Err(anyhow!("{} timed out", S::KIND))),
+      // once the open may have arrived, another try could start the
+      // handler twice
+      let opened = async {
+        let _ = send.set_priority(S::PRIORITY);
+        write_frame(&mut send, open).await?;
+        match timeout(REQUEST_TIMEOUT, read_frame::<_, Reply>(&mut recv)).await {
+          Ok(reply) => check(S::KIND, reply?),
+          Err(_) => Err(anyhow!("{} timed out", S::KIND)),
+        }
       };
-      Ok(check(S::KIND, reply).map(|_| (send, recv, conn)))
+      Ok(opened.await.map(|_| (send, recv, conn)))
     })
     .await?;
     let pipe = (self.pipes()).opened(sid, S::PRIORITY, carrier, self.best_conn(device));

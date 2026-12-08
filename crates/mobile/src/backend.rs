@@ -74,6 +74,8 @@ impl EngineBackend {
     crate::usb::spawn(rt.handle().clone(), engine.clone());
     #[cfg(target_os = "android")]
     crate::bluetooth::spawn(rt.handle().clone(), engine.clone());
+    #[cfg(target_os = "android")]
+    crate::battery::spawn(rt.handle().clone(), engine.clone());
     Ok(Self {
       rt,
       engine,

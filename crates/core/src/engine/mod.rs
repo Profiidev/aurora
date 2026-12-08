@@ -223,6 +223,8 @@ impl Engine {
   /// iroh does not abort on drop
   pub async fn shutdown(&self) {
     self.cancel_pairing();
+    // resumable streams fail now instead of waiting for a connection
+    self.best.lock().unwrap().clear();
     let conns: Vec<_> = (self.live.lock().unwrap().drain())
       .flat_map(|(_, l)| l.conns())
       .collect();
