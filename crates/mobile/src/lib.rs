@@ -9,6 +9,7 @@ mod bluetooth;
 mod bluetooth_ios;
 #[cfg(target_os = "android")]
 mod client;
+mod files;
 #[cfg(target_os = "android")]
 mod jvm;
 #[cfg(target_os = "android")]

@@ -3,6 +3,7 @@
 //! permission dialogs, battery prompt).
 
 use std::{
+  path::Path,
   sync::atomic::{AtomicBool, Ordering},
   thread::sleep,
   time::Duration,
@@ -11,7 +12,7 @@ use std::{
 use anyhow::Result;
 use aurora_core::{
   ipc::{self, commands as cmd},
-  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState},
+  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer},
 };
 use aurora_ui::{Backend, DaemonBackend};
 use gpui_mobile::android::jni as h;
@@ -84,8 +85,8 @@ fn with_activity<'a, 'b>(
   });
 }
 
-/// Once the engine answers: the Bluetooth permissions and the battery
-/// prompt, which need an activity
+/// Once the engine answers: the notification permission (first run), the
+/// Bluetooth permissions and the battery prompt, which need an activity
 fn prompts() {
   let settings = loop {
     match ipc::send::<cmd::SettingsGet>(()) {
@@ -94,6 +95,11 @@ fn prompts() {
     }
   };
   tell_background(settings.background.unwrap_or(true));
+  with_activity(
+    "dev.gpui.mobile.AuroraFiles",
+    jni::jni_str!("askNotifications"),
+    jni::jni_sig!("(Landroid/app/Activity;)V"),
+  );
   let granted = jvm::with_env(|env| {
     jvm::call_with_context(
       env,
@@ -167,6 +173,24 @@ impl Backend for AndroidBackend {
     self.0.set_background(on)?;
     tell_background(on);
     Ok(())
+  }
+  fn transfers(&self) -> Result<Vec<Transfer>> {
+    self.0.transfers()
+  }
+  fn send_file(&self, device: &str, path: &Path) -> Result<Transfer> {
+    self.0.send_file(device, path)
+  }
+  fn decide_file(&self, id: u64, accept: bool) -> Result<()> {
+    self.0.decide_file(id, accept)
+  }
+  fn cancel_file(&self, id: u64) -> Result<()> {
+    self.0.cancel_file(id)
+  }
+  fn set_files_auto_accept(&self, on: bool) -> Result<()> {
+    self.0.set_files_auto_accept(on)
+  }
+  fn set_files_dir(&self, dir: &Path) -> Result<()> {
+    self.0.set_files_dir(dir)
   }
   /// The engine counts the app as looked at only while it is on screen
   fn hold_presence(&self) {

@@ -214,6 +214,23 @@ impl Pipe {
     Ok(true)
   }
 
+  /// Gives up on the stream; the other side's reads and writes fail with `why`
+  pub fn abort(self, why: &str) {
+    self.shared.update(|st| {
+      if !st.complete() && st.failed.is_none() {
+        st.reset = Some(why.into());
+        st.failed = Some(why.into());
+      }
+    });
+  }
+
+  /// Typed frames from here on
+  pub fn framed<Tx: serde::Serialize, Rx: serde::de::DeserializeOwned>(
+    self,
+  ) -> super::Framed<Tx, Rx> {
+    super::Framed::new(self)
+  }
+
   /// Resolves once the other side acknowledged everything we wrote and our
   /// `finish`
   pub async fn flushed(&self) -> Result<()> {
@@ -411,7 +428,8 @@ async fn drive(shared: Arc<Shared>, first: Carrier, priority: i32, mut role: Rol
         break;
       }
       Outcome::Failed(why) => {
-        let _ = c.send.reset(0u32.into());
+        // finish, not reset: a reset would drop the `Seg::Reset` telling why
+        let _ = c.send.finish();
         shared.fail(why);
         break;
       }

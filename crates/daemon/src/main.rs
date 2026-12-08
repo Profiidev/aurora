@@ -1,8 +1,12 @@
+mod files;
+
 use anyhow::Result;
 use aurora_core::{
   config,
   engine::Engine,
   ipc::{self, IpcRegistry, IpcServer, commands},
+  peer::Services,
+  services::{Battery, Files},
 };
 use tracing::{error, info};
 
@@ -39,7 +43,10 @@ async fn main() -> Result<()> {
   let engine = Engine::start(
     loaded.config.settings(),
     &config::state_dir(),
-    aurora_core::peer::Services::new().with(aurora_core::services::Battery::default()),
+    Services::new().with(Battery::default()).with(Files::new(
+      loaded.config.files(),
+      files::DesktopFiles::default(),
+    )),
   )
   .await?;
   let _watcher = config::watch({
@@ -48,6 +55,9 @@ async fn main() -> Result<()> {
       if let Ok(config) = config {
         // ponytail: the QUIC port is read once at startup; restart to change it
         engine.set_settings(config.settings());
+        if let Ok(files) = engine.service::<Files>() {
+          files.configure(config.files());
+        }
       }
     }
   })

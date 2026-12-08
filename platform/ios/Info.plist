@@ -57,6 +57,11 @@
         <key>NSAllowsArbitraryLoads</key>
         <true />
     </dict>
+    <!-- received files land in Documents, shown in the Files app -->
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
     <!-- disabled: enable with gpui-mobile features image_picker / camera / microphone
     <key>NSPhotoLibraryUsageDescription</key>
     <string>This app needs access to your photo library to pick images.</string>

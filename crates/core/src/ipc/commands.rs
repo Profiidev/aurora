@@ -7,9 +7,14 @@ use anyhow::Result;
 use tokio::sync::{broadcast::error::RecvError, mpsc};
 
 use super::{IpcCommand, IpcRegistry, IpcStream};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
 use crate::{
   engine::Engine,
-  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState},
+  services::Files,
+  types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer},
 };
 
 macro_rules! command {
@@ -41,16 +46,23 @@ command!(PairNearby, "pair:nearby", () => Vec<Nearby>, |_p, e| e.scan().await);
 command!(DevicesList, "devices:list", () => Vec<DeviceStatus>, |_p, e| Ok(e.devices()));
 command!(DevicesUnpair, "devices:unpair", String => (), |p, e| e.unpair(&p).await);
 
-command!(SettingsGet, "settings:get", () => AppSettings, |_p, e| {
+/// What the settings screens show, from the running engine
+pub fn app_settings(e: &Engine) -> AppSettings {
   let s = e.settings();
-  Ok(AppSettings {
+  let files = e.service::<Files>().ok();
+  AppSettings {
     name: s.name,
     discovery: s.discovery,
     usb: Some(s.usb),
     bluetooth: Some(s.bluetooth),
     background: s.background,
-  })
-});
+    files_auto_accept: files.as_ref().is_some_and(|f| f.settings().auto_accept),
+    files_dir: (files.filter(|f| f.dir_configurable()))
+      .map(|f| f.settings().dir.display().to_string()),
+  }
+}
+
+command!(SettingsGet, "settings:get", () => AppSettings, |_p, e| Ok(app_settings(&e)));
 command!(SettingsSetDiscovery, "settings:set_discovery", bool => (), |p, e| {
   crate::config::set_discovery(&crate::config::state_dir(), p)?;
   let mut s = e.settings();
@@ -83,6 +95,50 @@ command!(SettingsSetBackground, "settings:set_background", bool => (), |p, e| {
   e.set_settings(s);
   Ok(())
 });
+
+command!(SettingsSetFilesAutoAccept, "settings:set_files_auto_accept", bool => (), |p, e| {
+  let files = e.service::<Files>()?;
+  crate::config::set_files_auto_accept(&crate::config::state_dir(), p)?;
+  let mut s = files.settings();
+  s.auto_accept = p;
+  files.configure(s);
+  e.config_changed();
+  Ok(())
+});
+
+command!(SettingsSetFilesDir, "settings:set_files_dir", PathBuf => (), |p, e| {
+  let files = e.service::<Files>()?;
+  anyhow::ensure!(files.dir_configurable(), "this device picks its own folder");
+  anyhow::ensure!(p.is_absolute(), "the folder must be an absolute path");
+  crate::config::set_files_dir(&crate::config::state_dir(), &p)?;
+  let mut s = files.settings();
+  s.dir = p;
+  files.configure(s);
+  e.config_changed();
+  Ok(())
+});
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendFile {
+  /// Hex id of a connected device
+  pub device: String,
+  /// Absolute path, read by the engine
+  pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Decision {
+  pub id: u64,
+  pub accept: bool,
+}
+
+command!(FilesSend, "files:send", SendFile => Transfer, |p, e| {
+  anyhow::ensure!(p.path.is_absolute(), "the path must be absolute");
+  Files::send(&e, &p.device, &p.path).await
+});
+command!(FilesList, "files:list", () => Vec<Transfer>, |_p, e| Files::list(&e));
+command!(FilesDecide, "files:decide", Decision => (), |p, e| Files::decide(&e, p.id, p.accept));
+command!(FilesCancel, "files:cancel", u64 => (), |p, e| Files::cancel(&e, p));
 
 /// Held open by the desktop app while its window is open: Bluetooth only
 /// runs while someone looks. Sends nothing.
@@ -149,6 +205,12 @@ pub fn register_all(registry: &mut IpcRegistry) {
     .register::<SettingsSetUsb>()
     .register::<SettingsSetBluetooth>()
     .register::<SettingsSetBackground>()
+    .register::<SettingsSetFilesAutoAccept>()
+    .register::<SettingsSetFilesDir>()
+    .register::<FilesSend>()
+    .register::<FilesList>()
+    .register::<FilesDecide>()
+    .register::<FilesCancel>()
     .register_stream::<UiPresent>()
     .register_stream::<Events>();
 }

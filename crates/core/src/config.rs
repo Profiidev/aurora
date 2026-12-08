@@ -14,7 +14,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
-use crate::engine::Settings;
+use crate::{engine::Settings, services::files::FilesSettings};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +25,7 @@ pub struct Config {
   pub transport: TransportConfig,
   pub mobile: MobileConfig,
   pub update: UpdateConfig,
+  pub files: FilesConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -69,6 +70,16 @@ pub struct MobileConfig {
   pub background: bool,
 }
 
+/// Received files
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilesConfig {
+  /// Save offered files without asking
+  pub auto_accept: bool,
+  /// Where they go; `~/Downloads/Aurora` when unset. Desktop only.
+  pub dir: Option<PathBuf>,
+}
+
 /// Desktop GUI only: self update of the deb and AppImage
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -111,6 +122,13 @@ impl Default for PairingConfig {
 }
 
 impl Config {
+  pub fn files(&self) -> FilesSettings {
+    FilesSettings {
+      auto_accept: self.files.auto_accept,
+      dir: (self.files.dir.clone()).unwrap_or_else(crate::services::files::default_dir),
+    }
+  }
+
   pub fn settings(&self) -> Settings {
     Settings {
       name: self.device.name.clone().unwrap_or_else(host_name),
@@ -194,13 +212,25 @@ pub fn set_auto_update(dir: &Path, enabled: bool) -> Result<()> {
   set_flag(dir, "update", "auto", enabled)
 }
 
+pub fn set_files_auto_accept(dir: &Path, enabled: bool) -> Result<()> {
+  set_flag(dir, "files", "auto_accept", enabled)
+}
+
+pub fn set_files_dir(dir: &Path, files: &Path) -> Result<()> {
+  set_value(dir, "files", "dir", files.display().to_string().into())
+}
+
 fn set_flag(dir: &Path, section: &str, key: &str, value: bool) -> Result<()> {
+  set_value(dir, section, key, value.into())
+}
+
+fn set_value(dir: &Path, section: &str, key: &str, value: toml::Value) -> Result<()> {
   update_state(dir, |table| {
     let section = table
       .entry(section)
       .or_insert_with(|| toml::Value::Table(Default::default()));
     if let Some(section) = section.as_table_mut() {
-      section.insert(key.into(), value.into());
+      section.insert(key.into(), value);
     }
   })
 }

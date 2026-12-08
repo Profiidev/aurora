@@ -1,5 +1,7 @@
+use std::path::Path;
+
 use anyhow::Result;
-use aurora_core::types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState};
+use aurora_core::types::{AppSettings, DeviceStatus, Event, Nearby, PairInfo, PairState, Transfer};
 
 /// What the views need from the pairing engine. Blocking: views call it from
 /// a background task. Desktop talks to `aurorad`, mobile owns an engine.
@@ -19,6 +21,15 @@ pub trait Backend: Send + Sync + 'static {
   fn set_bluetooth(&self, on: bool) -> Result<()>;
   /// Phone only: keep the engine running when the app is closed
   fn set_background(&self, on: bool) -> Result<()>;
+  /// Running and recent file transfers
+  fn transfers(&self) -> Result<Vec<Transfer>>;
+  /// Offers the file at `path` to connected `device`
+  fn send_file(&self, device: &str, path: &Path) -> Result<Transfer>;
+  /// The answer to an incoming file offer
+  fn decide_file(&self, id: u64, accept: bool) -> Result<()>;
+  fn cancel_file(&self, id: u64) -> Result<()>;
+  fn set_files_auto_accept(&self, on: bool) -> Result<()>;
+  fn set_files_dir(&self, dir: &Path) -> Result<()>;
   /// Tells the engine a window is open, for as long as the process lives;
   /// Bluetooth only runs while someone looks
   fn hold_presence(&self) {}
@@ -89,6 +100,27 @@ mod daemon {
     }
     fn set_background(&self, on: bool) -> Result<()> {
       ipc::send::<cmd::SettingsSetBackground>(on)
+    }
+    fn transfers(&self) -> Result<Vec<Transfer>> {
+      ipc::send::<cmd::FilesList>(())
+    }
+    fn send_file(&self, device: &str, path: &Path) -> Result<Transfer> {
+      ipc::send::<cmd::FilesSend>(cmd::SendFile {
+        device: device.into(),
+        path: path.into(),
+      })
+    }
+    fn decide_file(&self, id: u64, accept: bool) -> Result<()> {
+      ipc::send::<cmd::FilesDecide>(cmd::Decision { id, accept })
+    }
+    fn cancel_file(&self, id: u64) -> Result<()> {
+      ipc::send::<cmd::FilesCancel>(id)
+    }
+    fn set_files_auto_accept(&self, on: bool) -> Result<()> {
+      ipc::send::<cmd::SettingsSetFilesAutoAccept>(on)
+    }
+    fn set_files_dir(&self, dir: &Path) -> Result<()> {
+      ipc::send::<cmd::SettingsSetFilesDir>(dir.into())
     }
     fn hold_presence(&self) {
       std::thread::spawn(|| {

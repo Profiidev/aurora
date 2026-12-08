@@ -5,5 +5,6 @@
 
 pub mod battery;
 pub mod core;
+pub mod files;
 
-pub use self::{battery::Battery, core::Core};
+pub use self::{battery::Battery, core::Core, files::Files};

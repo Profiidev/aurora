@@ -89,6 +89,45 @@ pub enum Event {
   DeviceDisconnected(String),
   Unpaired(String),
   ConfigChanged,
+  /// A file transfer started, progressed or ended
+  Transfer(Transfer),
+}
+
+/// A file sent to or received from a paired device
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Transfer {
+  pub id: u64,
+  /// Hex id of the other device
+  pub device: String,
+  pub device_name: String,
+  /// File name, without directories
+  pub name: String,
+  pub size: u64,
+  pub incoming: bool,
+  /// Bytes moved so far
+  pub done: u64,
+  pub state: TransferState,
+  /// Incoming: where it was saved. Outgoing: what was sent.
+  pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum TransferState {
+  /// Incoming: waiting for the local user to accept
+  Offered,
+  /// Outgoing: waiting for the other side to accept
+  Waiting,
+  Running,
+  Done,
+  Declined,
+  Cancelled,
+  Failed(String),
+}
+
+impl TransferState {
+  pub fn is_over(&self) -> bool {
+    !matches!(self, Self::Offered | Self::Waiting | Self::Running)
+  }
 }
 
 /// What the settings screens read and change
@@ -105,4 +144,10 @@ pub struct AppSettings {
   /// Phone only: keep running when the app is closed
   #[serde(default)]
   pub background: Option<bool>,
+  /// Received files are saved without asking
+  #[serde(default)]
+  pub files_auto_accept: bool,
+  /// Where received files go; `None` where the platform decides (phone)
+  #[serde(default)]
+  pub files_dir: Option<String>,
 }

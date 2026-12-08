@@ -168,6 +168,12 @@
             android:foregroundServiceType="connectedDevice"
             android:process=":engine"
         />
+        <!-- Accept / Decline on an incoming file's notification, next to the engine -->
+        <receiver
+            android:name="dev.gpui.mobile.AuroraFiles$Decision"
+            android:exported="false"
+            android:process=":engine"
+        />
         <receiver
             android:name="dev.gpui.mobile.AuroraBootReceiver"
             android:exported="true"

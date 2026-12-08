@@ -145,6 +145,11 @@ impl Engine {
     self.emit(Event::ConfigChanged);
   }
 
+  /// Tells the UI that settings outside [`Settings`] changed
+  pub fn config_changed(&self) {
+    self.emit(Event::ConfigChanged);
+  }
+
   pub fn settings(&self) -> Settings {
     self.settings.read().unwrap().clone()
   }

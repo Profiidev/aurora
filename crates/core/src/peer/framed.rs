@@ -15,7 +15,7 @@ pub struct Framed<Tx, Rx> {
 }
 
 impl<Tx: Serialize, Rx: DeserializeOwned> Framed<Tx, Rx> {
-  pub(super) fn new(pipe: Pipe) -> Self {
+  pub(crate) fn new(pipe: Pipe) -> Self {
     Self {
       pipe,
       _types: PhantomData,
@@ -59,6 +59,11 @@ impl<Tx: Serialize, Rx: DeserializeOwned> Framed<Tx, Rx> {
   /// Resolves once the other side received everything up to our `finish`
   pub async fn flushed(&self) -> Result<()> {
     self.pipe.flushed().await
+  }
+
+  /// Gives up on the stream; the other side fails with `why`
+  pub fn abort(self, why: &str) {
+    self.pipe.abort(why);
   }
 
   /// The raw pipe, carrying on where the frames ended
