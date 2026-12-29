@@ -5,15 +5,18 @@ on:
   push:
     branches:
       - main
-  schedule:
-    - cron: "10 0 * * 1" # every Monday at 0:10 AM
-    - cron: "10 0 1 * *" # every first day of the month at 0:10 AM
   issues:
     types:
       - edited
   pull_request:
     types:
       - edited
+
+# one Renovate run at a time: a running job is never cancelled, newer triggers wait
+# (GitHub keeps only the latest pending run, which is enough for Renovate)
+concurrency:
+  group: renovate
+  cancel-in-progress: false
 
 env:
   cache_dir: /tmp/renovate/cache/renovate/repository
