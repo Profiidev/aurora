@@ -23,10 +23,16 @@ fn settings(name: &str) -> Settings {
   }
 }
 
+fn services() -> aurora_core::peer::Services {
+  aurora_core::peer::Services::new()
+}
+
 async fn engine(name: &str) -> (Arc<Engine>, tempfile::TempDir) {
   let dir = tempfile::tempdir().unwrap();
   (
-    Engine::start(settings(name), dir.path()).await.unwrap(),
+    Engine::start(settings(name), dir.path(), services())
+      .await
+      .unwrap(),
     dir,
   )
 }
@@ -197,10 +203,12 @@ async fn refusal_tells_the_dialer_why() {
 #[tokio::test]
 async fn reconnects_after_a_restart_on_a_new_port() {
   let (ddir, pdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-  let desktop = Engine::start(settings("desktop"), ddir.path())
+  let desktop = Engine::start(settings("desktop"), ddir.path(), services())
     .await
     .unwrap();
-  let phone = Engine::start(settings("phone"), pdir.path()).await.unwrap();
+  let phone = Engine::start(settings("phone"), pdir.path(), services())
+    .await
+    .unwrap();
   let (mut dev, mut pev) = (desktop.events(), phone.events());
 
   let info = desktop.start_pairing().unwrap();
@@ -223,8 +231,12 @@ async fn reconnects_after_a_restart_on_a_new_port() {
     discovery: true,
     ..settings(name)
   };
-  let desktop = Engine::start(on("desktop"), ddir.path()).await.unwrap();
-  let phone = Engine::start(on("phone"), pdir.path()).await.unwrap();
+  let desktop = Engine::start(on("desktop"), ddir.path(), services())
+    .await
+    .unwrap();
+  let phone = Engine::start(on("phone"), pdir.path(), services())
+    .await
+    .unwrap();
   assert!(desktop.port() != ports.0 && phone.port() != ports.1);
   let (mut dev, mut pev) = (desktop.events(), phone.events());
 
@@ -258,8 +270,12 @@ async fn nearby_lists_names_over_mdns() {
     ..settings(name)
   };
   let (dd, pd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-  let desktop = Engine::start(on("desktop"), dd.path()).await.unwrap();
-  let _phone = Engine::start(on("phone"), pd.path()).await.unwrap();
+  let desktop = Engine::start(on("desktop"), dd.path(), services())
+    .await
+    .unwrap();
+  let _phone = Engine::start(on("phone"), pd.path(), services())
+    .await
+    .unwrap();
   timeout(Duration::from_secs(30), async {
     loop {
       if desktop
@@ -308,7 +324,9 @@ async fn failed(rx: &mut Receiver<Event>) -> String {
 async fn receiver_refuses_a_device_it_already_paired() {
   let (desktop, _d) = engine("desktop").await;
   let pdir = tempfile::tempdir().unwrap();
-  let phone = Engine::start(settings("phone"), pdir.path()).await.unwrap();
+  let phone = Engine::start(settings("phone"), pdir.path(), services())
+    .await
+    .unwrap();
   pair(&desktop, &phone).await;
   phone.shutdown().await;
   drop(phone);
@@ -316,7 +334,7 @@ async fn receiver_refuses_a_device_it_already_paired() {
   // the same key with an empty store: only the desktop remembers the pairing
   let fresh = tempfile::tempdir().unwrap();
   std::fs::copy(pdir.path().join("key"), fresh.path().join("key")).unwrap();
-  let phone = Engine::start(settings("phone"), fresh.path())
+  let phone = Engine::start(settings("phone"), fresh.path(), services())
     .await
     .unwrap();
   let mut pev = phone.events();
@@ -345,8 +363,12 @@ async fn a_second_dialer_is_refused_while_confirming() {
 async fn confirming_times_out() {
   let quick = |name| with(name, |s| s.pairing_timeout = Duration::from_millis(500));
   let (dd, pd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-  let desktop = Engine::start(quick("desktop"), dd.path()).await.unwrap();
-  let phone = Engine::start(quick("phone"), pd.path()).await.unwrap();
+  let desktop = Engine::start(quick("desktop"), dd.path(), services())
+    .await
+    .unwrap();
+  let phone = Engine::start(quick("phone"), pd.path(), services())
+    .await
+    .unwrap();
   let (mut dev, mut pev) = (desktop.events(), phone.events());
   let info = desktop.start_pairing().unwrap();
   phone.connect(&info.link).await.unwrap();
@@ -387,7 +409,9 @@ async fn cancelling_stops_a_dial() {
 async fn an_unpair_made_while_offline_arrives_on_reconnect() {
   let (desktop, _d) = engine("desktop").await;
   let pdir = tempfile::tempdir().unwrap();
-  let phone = Engine::start(settings("phone"), pdir.path()).await.unwrap();
+  let phone = Engine::start(settings("phone"), pdir.path(), services())
+    .await
+    .unwrap();
   pair(&desktop, &phone).await;
   phone.shutdown().await;
   drop(phone);
@@ -395,7 +419,9 @@ async fn an_unpair_made_while_offline_arrives_on_reconnect() {
   let id = desktop.devices()[0].device.id.clone();
   desktop.unpair(&id).await.unwrap();
   // the desktop kept its port, so the phone's stored address still works
-  let phone = Engine::start(settings("phone"), pdir.path()).await.unwrap();
+  let phone = Engine::start(settings("phone"), pdir.path(), services())
+    .await
+    .unwrap();
   let mut pev = phone.events();
   next(&mut pev, |e| matches!(e, Event::Unpaired(_))).await;
   assert!(phone.devices().is_empty());
@@ -405,8 +431,12 @@ async fn an_unpair_made_while_offline_arrives_on_reconnect() {
 async fn a_bare_device_id_is_enough_on_the_local_network() {
   let on = |name| with(name, |s| s.discovery = true);
   let (dd, pd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-  let desktop = Engine::start(on("desktop"), dd.path()).await.unwrap();
-  let phone = Engine::start(on("phone"), pd.path()).await.unwrap();
+  let desktop = Engine::start(on("desktop"), dd.path(), services())
+    .await
+    .unwrap();
+  let phone = Engine::start(on("phone"), pd.path(), services())
+    .await
+    .unwrap();
   let mut dev = desktop.events();
   desktop.start_pairing().unwrap();
   phone.connect(&hex(&desktop.id())).await.unwrap();
@@ -426,8 +456,12 @@ async fn connecting_to_ourselves_or_garbage_fails() {
 #[tokio::test]
 async fn discovery_switches_on_and_off_while_running() {
   let (dd, pd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-  let desktop = Engine::start(settings("desktop"), dd.path()).await.unwrap();
-  let phone = Engine::start(settings("phone"), pd.path()).await.unwrap();
+  let desktop = Engine::start(settings("desktop"), dd.path(), services())
+    .await
+    .unwrap();
+  let phone = Engine::start(settings("phone"), pd.path(), services())
+    .await
+    .unwrap();
   for e in [&desktop, &phone] {
     e.set_settings(with(&e.settings().name, |s| s.discovery = true));
   }

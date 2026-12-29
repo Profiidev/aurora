@@ -9,7 +9,10 @@ use std::{
 use anyhow::{Result, bail};
 use aurora_core::{
   pairing::Target,
-  types::{AppSettings, Confirm, Device, DeviceStatus, Event, Nearby, PairInfo, PairState},
+  types::{
+    AppSettings, Confirm, Device, DeviceStatus, Event, FileSource, Nearby, PairInfo, PairState,
+    Transfer, TransferState,
+  },
 };
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
 use gpui_kit::component::Root;
@@ -21,6 +24,7 @@ pub struct State {
   pub pair: PairState,
   pub nearby: Vec<Nearby>,
   pub settings: AppSettings,
+  pub transfers: Vec<Transfer>,
   /// Every backend call, in order
   pub calls: Vec<String>,
   /// The next `connect` fails with this
@@ -42,7 +46,10 @@ impl FakeBackend {
         usb: Some(true),
         bluetooth: Some(true),
         background: Some(true),
+        files_auto_accept: false,
+        files_dir: Some("/home/test/Downloads/Aurora".into()),
       },
+      transfers: Vec::new(),
       calls: Vec::new(),
       connect_error: None,
     })))
@@ -85,11 +92,27 @@ pub fn device(id: &str, name: &str) -> DeviceStatus {
       paired_at: 1,
       relay: None,
       addrs: vec![],
+      services: None,
     },
     connected: true,
     battery: None,
     charging: false,
     via: Some("USB".into()),
+    services: vec!["core".into(), "battery".into(), "files".into()],
+  }
+}
+
+pub fn transfer(id: u64, incoming: bool, state: TransferState) -> Transfer {
+  Transfer {
+    id,
+    device: "a".into(),
+    device_name: "home".into(),
+    name: "photo.jpg".into(),
+    size: Some(2048),
+    incoming,
+    done: 1024,
+    state,
+    path: None,
   }
 }
 
@@ -175,8 +198,45 @@ impl Backend for FakeBackend {
     self.log(format!("set_bluetooth {on}")).settings.bluetooth = Some(on);
     Ok(())
   }
+  fn transfers(&self) -> Result<Vec<Transfer>> {
+    Ok(self.0.lock().unwrap().transfers.clone())
+  }
+  fn send_file(&self, device: &str, source: FileSource) -> Result<Transfer> {
+    let mut s = self.log(format!("send_file {device} {source:?}"));
+    let t = transfer(s.transfers.len() as u64 + 1, false, TransferState::Waiting);
+    s.transfers.push(t.clone());
+    Ok(t)
+  }
+  fn decide_file(&self, id: u64, accept: bool) -> Result<()> {
+    drop(self.log(format!("decide_file {id} {accept}")));
+    Ok(())
+  }
+  fn cancel_file(&self, id: u64) -> Result<()> {
+    drop(self.log(format!("cancel_file {id}")));
+    Ok(())
+  }
+  fn set_files_auto_accept(&self, on: bool) -> Result<()> {
+    self
+      .log(format!("set_files_auto_accept {on}"))
+      .settings
+      .files_auto_accept = on;
+    Ok(())
+  }
+  fn set_files_dir(&self, dir: &std::path::Path) -> Result<()> {
+    self
+      .log(format!("set_files_dir {}", dir.display()))
+      .settings
+      .files_dir = Some(dir.display().to_string());
+    Ok(())
+  }
   fn events(&self) -> Box<dyn Iterator<Item = Event> + Send> {
-    Box::new(std::iter::empty())
+    // blocks for good: an iterator that ends drops the view's channel from
+    // this foreign thread, which the test scheduler reports as nondeterminism
+    Box::new(std::iter::from_fn(|| {
+      loop {
+        std::thread::park();
+      }
+    }))
   }
 }
 

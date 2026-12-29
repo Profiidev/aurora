@@ -1,6 +1,7 @@
 mod app;
 mod backend;
 mod desktop;
+mod files;
 mod mobile;
 #[cfg(test)]
 mod test_support;

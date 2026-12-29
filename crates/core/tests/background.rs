@@ -24,6 +24,7 @@ async fn background_setting_round_trips_into_the_state_dir() {
       ..settings("phone")
     },
     dir.path(),
+    services(),
   )
   .await
   .unwrap();

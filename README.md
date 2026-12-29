@@ -24,7 +24,7 @@ Dependencies and package metadata are declared once in the root `Cargo.toml`.
 
 - Pairing, mTLS, BLAKE3, permissions, device store: `aurora_core` + `aurora_proto`
 - LAN/relay/USB/BLE links, reconnect: `aurora_transport`
-- Notifications, SMS, calls, media, files, clipboard, commands, battery, input: `aurora_core` feature modules; desktop side in `aurora_daemon`, phone side in `aurora_mobile`
+- Notifications, SMS, calls, media, files, clipboard, commands, battery, input: `aurora_core` services (`crates/core/src/services`); platform hooks in `aurora_daemon` (desktop) and `aurora_mobile` (phone)
 - Screen mirror, remote control, webcam, second display: `aurora_viewer`
 - Tray, panel, settings: `aurora_gui` + `aurora_ui`
 
@@ -63,23 +63,52 @@ On Android the engine runs in a foreground service in its own process
 (`:engine`), the phone's counterpart of aurorad: the app UI talks to it over
 the same local IPC socket, so the phone stays connected while the app is
 closed and the engine starts again after a reboot. Its notification goes to
-a silent channel and Aurora never asks for the notification permission, so
-it does not show in the shade. "Run in background" (`[mobile] background`,
-default on) turns this off: the engine then only runs while the app is open.
-The app asks once to be exempted from battery optimization.
+a silent channel, so it does not show in the shade. "Run in background"
+(`[mobile] background`, default on) turns this off: the engine then only runs
+while the app is open. On first start the app asks once for the notification
+permission (incoming files are asked about through notifications while the
+app is closed) and once to be exempted from battery optimization.
 
 iOS has no equivalent: it suspends apps shortly after they leave the screen,
 and its background exceptions (Bluetooth, periodic refresh, push wake-ups)
 cannot hold a live connection. On iOS Aurora is connected only while the app
 is open.
 
-## Peer messages
+## Files
 
-Paired devices talk through types registered in
-`crates/core/src/peer/messages.rs`, like the IPC commands: implement
-`PeerMessage` (one-way), `PeerRequest` (answered) or `PeerStream` (typed
-channel), add it to `register_all`, and send it with `Engine::notify`,
-`Engine::request` or `Engine::open_stream`.
+`aurora send <device> <file>`, the "Send file" buttons, or `Files::send`
+offer a file to a connected device. The receiver asks its user first unless
+`[files] auto_accept = true`: in the app when a window is open, otherwise
+through a desktop or Android notification; unanswered offers are declined
+after 5 minutes. The sender reads the file once, hashing as it goes (on
+Android straight from the picked document, without a copy); bytes go to a
+`.part` file, are checked against the offered size and the BLAKE3 hash sent
+at the end, then saved under a free name: on the desktop
+in `[files] dir` (default `~/Downloads/Aurora`), on Android in
+Downloads/Aurora, on iOS in the app's Documents (shown in the Files app).
+Either side can cancel; `aurora files list|accept|decline|cancel` manage
+transfers from the CLI.
+
+## Peer services
+
+What paired devices say to each other is organized in services
+(`crates/core/src/services`, one module each). A service implements
+`peer::Service`: it owns its state, registers the kinds it receives and is
+told when a device connects or goes. Each binary picks its services at
+runtime (`Services::new().with(...)`, passed to `Engine::start`); `Hello`
+announces their names, so `Engine::supports::<S>` tells what the other side
+runs, and a device's record can limit which services it may use.
+
+A kind is a type implementing `PeerMessage` (one-way), `PeerRequest`
+(answered), `PeerStream` (a typed channel that can switch to raw bytes) or
+`PeerDatagram` (unreliable, real-time, with a fixed id), sent with
+`Engine::notify`, `request`, `open_stream` or `send_datagram`. Its `KIND`
+starts with the service name (`files:send`). Streams survive the connection
+they started on: when it breaks or a better path (USB) comes up, they carry
+on over the best connection and replay what was not acknowledged.
+Messages and requests are retried once on another connection. A device
+without a handler answers `Unsupported`, so builds of different ages get
+along.
 
 ## Commands
 

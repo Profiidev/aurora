@@ -1,10 +1,11 @@
 use std::io::{self, BufRead, Write};
 
 use anyhow::Result;
+use anyhow::{anyhow, bail};
 use aurora_core::{
   config,
   ipc::{self, commands as cmd},
-  types::{Confirm, DeviceStatus, Event, PairInfo, PairState},
+  types::{Confirm, DeviceStatus, Event, FileSource, PairInfo, PairState, Transfer, TransferState},
 };
 use clap::{Parser, Subcommand};
 use qrcode::{QrCode, render::unicode};
@@ -27,6 +28,27 @@ enum Commands {
   /// Configuration files
   #[command(subcommand)]
   Config(Config),
+  /// Send a file to a connected device and wait until it arrived
+  Send {
+    /// Device name or the start of its ID
+    device: String,
+    file: std::path::PathBuf,
+  },
+  /// File transfers
+  #[command(subcommand)]
+  Files(Files),
+}
+
+#[derive(Subcommand)]
+enum Files {
+  /// Running and recent transfers
+  List,
+  /// Accept an offered file
+  Accept { id: u64 },
+  /// Decline an offered file
+  Decline { id: u64 },
+  /// Stop a transfer
+  Cancel { id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -74,6 +96,8 @@ impl Cli {
       Commands::Pair(p) => p.run(),
       Commands::Devices(d) => d.run(),
       Commands::Config(c) => c.run(),
+      Commands::Send { device, file } => send(&device, &file),
+      Commands::Files(f) => f.run(),
     }
   }
 }
@@ -179,6 +203,7 @@ impl Devices {
           battery,
           charging,
           via,
+          ..
         } in ipc::send::<cmd::DevicesList>(())?
         {
           let state = match via {
@@ -212,6 +237,83 @@ impl Config {
       Config::Show => print!("{}", toml::to_string_pretty(&loaded.config)?),
     }
     Ok(())
+  }
+}
+
+/// The connected device `query` names: its name, or the start of its ID
+fn find_device(query: &str) -> Result<String> {
+  let devices = ipc::send::<cmd::DevicesList>(())?;
+  let found: Vec<_> = (devices.iter())
+    .filter(|d| d.device.name.eq_ignore_ascii_case(query) || d.device.id.starts_with(query))
+    .collect();
+  match found[..] {
+    [d] if d.connected => Ok(d.device.id.clone()),
+    [d] => bail!("{} is not connected", d.device.name),
+    [] => bail!("no paired device matches {query}"),
+    _ => bail!("{query} matches several devices; use more of the ID"),
+  }
+}
+
+fn send(device: &str, file: &std::path::Path) -> Result<()> {
+  let device = find_device(device)?;
+  let path = std::fs::canonicalize(file).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+  let events = ipc::subscribe::<cmd::Events>(())?;
+  let source = FileSource::Path(path);
+  let sent = ipc::send::<cmd::FilesSend>(cmd::SendFile { device, source })?;
+  println!("offered {}, waiting for the device", sent.name);
+  for event in events {
+    let Event::Transfer(t) = event? else { continue };
+    if t.id != sent.id {
+      continue;
+    }
+    match t.state {
+      TransferState::Running => match t.percent() {
+        Some(p) => eprint!("\r{p}%"),
+        None => eprint!("\r{} bytes", t.done),
+      },
+      TransferState::Done => {
+        eprintln!();
+        println!("sent");
+        return Ok(());
+      }
+      TransferState::Declined => bail!("declined"),
+      TransferState::Cancelled => bail!("cancelled"),
+      TransferState::Failed(e) => bail!("{e}"),
+      TransferState::Offered | TransferState::Waiting => {}
+    }
+  }
+  bail!("aurorad went away")
+}
+
+impl Files {
+  fn run(self) -> Result<()> {
+    match self {
+      Files::List => {
+        for t in ipc::send::<cmd::FilesList>(())? {
+          print_transfer(&t);
+        }
+        Ok(())
+      }
+      Files::Accept { id } => ipc::send::<cmd::FilesDecide>(cmd::Decision { id, accept: true }),
+      Files::Decline { id } => ipc::send::<cmd::FilesDecide>(cmd::Decision { id, accept: false }),
+      Files::Cancel { id } => ipc::send::<cmd::FilesCancel>(id),
+    }
+  }
+}
+
+fn print_transfer(t: &Transfer) {
+  let dir = if t.incoming { "from" } else { "to" };
+  let state = match &t.state {
+    TransferState::Offered => "offered, accept with `aurora files accept`".into(),
+    TransferState::Running => {
+      (t.percent()).map_or_else(|| format!("{} bytes", t.done), |p| format!("{p}%"))
+    }
+    TransferState::Failed(e) => format!("failed: {e}"),
+    s => format!("{s:?}").to_lowercase(),
+  };
+  println!("{:>4}  {} {dir} {}  {state}", t.id, t.name, t.device_name);
+  if let Some(path) = &t.path {
+    println!("      {path}");
   }
 }
 

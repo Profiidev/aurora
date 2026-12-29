@@ -14,6 +14,11 @@ use crate::{backend::EngineBackend, jvm};
 
 static ENGINE: OnceLock<EngineBackend> = OnceLock::new();
 
+/// The engine of this process, once started
+pub fn engine() -> Option<std::sync::Arc<aurora_core::engine::Engine>> {
+  ENGINE.get().map(|b| b.engine.clone())
+}
+
 /// `<files>/aurora.sock`: app private, the same in both processes
 pub fn socket_path(files: &std::path::Path) -> PathBuf {
   files.join("aurora.sock")

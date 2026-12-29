@@ -4,11 +4,14 @@ extern crate gpui_mobile;
 
 mod backend;
 #[cfg(target_os = "android")]
+mod battery;
+#[cfg(target_os = "android")]
 mod bluetooth;
 #[cfg(any(target_os = "ios", test))]
 mod bluetooth_ios;
 #[cfg(target_os = "android")]
 mod client;
+mod files;
 #[cfg(target_os = "android")]
 mod jvm;
 #[cfg(target_os = "android")]

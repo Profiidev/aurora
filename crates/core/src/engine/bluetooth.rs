@@ -33,7 +33,8 @@ impl Engine {
     PresenceGuard(self.ui.clone())
   }
 
-  fn ui_present(&self) -> bool {
+  /// An app window is open (desktop) or the app is in front (phone)
+  pub fn ui_present(&self) -> bool {
     self.ui.load(Ordering::Acquire) > 0
   }
 
@@ -44,8 +45,9 @@ impl Engine {
 
   /// A paired device has no connection at all
   fn any_offline(&self) -> bool {
+    let paired = self.paired();
     let live = self.live.lock().unwrap();
-    (self.store.lock().unwrap().devices().iter()).any(|d| !live.contains_key(&d.id))
+    paired.iter().any(|d| !live.contains_key(&d.id))
   }
 
   /// Bluetooth may be used at all: switched on and someone looking. Links
@@ -68,8 +70,9 @@ impl Engine {
     if self.pairing_nearby() {
       return true;
     }
+    let paired = self.paired();
     let live = self.live.lock().unwrap();
-    (self.store.lock().unwrap().devices().iter()).any(|d| {
+    paired.iter().any(|d| {
       unhex(&d.id).is_ok_and(|id: aurora_proto::Id| id[..PREFIX_LEN] == prefix[..])
         && !live.contains_key(&d.id)
     })
