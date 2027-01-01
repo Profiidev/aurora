@@ -308,11 +308,9 @@ pub fn remote_id(conn: &Connection) -> Id {
 /// The path the connection uses right now
 pub fn via(conn: &Connection) -> Via {
   let paths = conn.paths();
-  match paths
-    .iter()
-    .find(|p| p.is_selected())
-    .map(|p| p.remote_addr().clone())
-  {
+  // iroh can hand out a connection before it marks a path selected
+  let path = (paths.iter().find(|p| p.is_selected())).or_else(|| paths.iter().next());
+  match path.map(|p| p.remote_addr().clone()) {
     Some(TransportAddr::Ip(a)) => Via::Direct(a),
     Some(TransportAddr::Custom(c)) => {
       LinkKind::from_transport_id(c.id()).map_or(Via::Relay, Via::Link)
