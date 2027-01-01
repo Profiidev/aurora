@@ -27,7 +27,7 @@ val keystoreProperties = Properties().apply {
 
 android {
     namespace = "io.profidev.aurora"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "io.profidev.aurora"
