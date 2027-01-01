@@ -29,8 +29,8 @@ aurora_transport = { path = "crates/transport" }
 aurora_ui = { path = "crates/ui" }
 
 # GPUI ecosystem
-gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false }
-gpui-kit = { version = "0.13.0", default-features = false, features = [
+gpui = { package = "gpui-pre", version = "=0.3.10", default-features = false }
+gpui-kit = { version = "0.8.1", default-features = false, features = [
   "component",
   "assets"
 ] }
