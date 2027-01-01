@@ -27,7 +27,7 @@ val keystoreProperties = Properties().apply {
 
 android {
     namespace = "io.profidev.aurora"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "io.profidev.aurora"
@@ -116,21 +116,21 @@ android {
 
 dependencies {
     // AndroidX core for NotificationCompat (used by GpuiNotifications)
-    implementation("androidx.core:core:1.12.0")
+    implementation("androidx.core:core:1.20.0")
     // AndroidX SplashScreen compat (used by GpuiActivity to hold splash until native init)
-    implementation("androidx.core:core-splashscreen:1.0.1")
+    implementation("androidx.core:core-splashscreen:1.2.0")
     // AndroidX Biometric for BiometricPrompt (used by GpuiAuthActivity)
-    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.biometric:biometric:1.4.0")
     // AndroidX Media for MediaSessionCompat (used by GpuiMediaSession for system controls)
-    implementation("androidx.media:media:1.7.1")
+    implementation("androidx.media:media:1.8.0")
     // QR scanner (AuroraQrActivity): CameraX preview + analysis feeding ML Kit's bundled model
     // 1.4+: 16 KB page aligned native libs (Android 15+ devices)
-    val cameraX = "1.4.2"
+    val cameraX = "1.7.0"
     implementation("androidx.camera:camera-core:$cameraX")
     implementation("androidx.camera:camera-camera2:$cameraX")
     implementation("androidx.camera:camera-lifecycle:$cameraX")
     implementation("androidx.camera:camera-view:$cameraX")
     implementation("com.google.mlkit:barcode-scanning:17.3.0")
-    implementation("androidx.activity:activity:1.9.3")
+    implementation("androidx.activity:activity:1.13.1")
 
 }
